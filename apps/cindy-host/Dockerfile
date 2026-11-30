@@ -21,9 +21,13 @@ RUN node scripts/ensure-agent-binaries.mjs --kinds=codex \
     && node scripts/ensure-agent-binaries.mjs --kinds=claude \
     && mkdir -p /agents/codex /agents/claude \
     && cp -a apps/codex-package-bin/linux-$(node -p process.arch)/. /agents/codex/ \
-    && cp apps/claude-code-bin/linux-$(node -p process.arch)/claude /agents/claude/claude
+    && cp apps/claude-code-bin/linux-$(node -p process.arch)/claude /agents/claude/claude \
+    && printf 'ready\n' > /agents-ready
 
 FROM toolchain AS build
+# BuildKit runs independent stages in parallel; the workspace install would then share the link with the
+# ~190 MB Codex download, which aborts below 200 KB/s. Wait for the agent stage (tiny marker, still cached).
+COPY --from=agents /agents-ready /tmp/agents-ready
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY dependency-patches ./dependency-patches
 COPY packages ./packages
