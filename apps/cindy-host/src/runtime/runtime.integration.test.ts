@@ -307,12 +307,14 @@ describe('Node provider host', () => {
       // claudeExtraModels: Claude Code hides non-compiled models while telemetry is off, so owners add ids
       // explicitly. Extras follow the discovered list, an already discovered id is not duplicated, and an
       // extra is advertised by name and admitted for sessions and shares like a discovered model.
-      const provider = await createClaudeProvider(dir, quietRuntimeLogger(), settings, { extraModels: ['claude-opus-4-8', 'claude-opus-4-7'] });
+      const provider = await createClaudeProvider(dir, quietRuntimeLogger(), settings, { extraModels: ['claude-opus-4-8[1m]', 'claude-opus-4-6', 'claude-opus-4-7'] });
       try {
-        expect([...provider.modelIds]).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-opus-4-8']);
-        expect(provider.view(true).models['claude-code'].at(-1)).toMatchObject({ id: 'claude-opus-4-8', name: 'Opus 4.8' });
-        // A 1M window would be requested as claude-opus-4-8[1m], which subscriptions bill as usage credits.
-        expect(provider.agent.capabilities.availableModels.find(model => model.id === 'claude-opus-4-8')?.contextWindow).toBe(200_000);
+        expect([...provider.modelIds]).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-opus-4-8', 'claude-opus-4-6']);
+        expect(provider.view(true).models['claude-code'].at(-1)).toMatchObject({ id: 'claude-opus-4-6', name: 'Opus 4.6' });
+        // The window picks the wire id: 1M → claude-opus-4-8[1m]; without the suffix 200K → claude-opus-4-6,
+        // because plans may bill 1M on older models as usage credits.
+        const windows = Object.fromEntries(provider.agent.capabilities.availableModels.map(model => [model.id, model.contextWindow]));
+        expect([windows['claude-opus-4-8'], windows['claude-opus-4-6']]).toEqual([1_000_000, 200_000]);
       } finally { await provider.dispose(); }
       expect(requests.map(req => req.url)).toEqual(['http://claude-api.invalid/v1/models?limit=100',
         'http://claude-api.invalid/v1/models?limit=100&after_id=claude-opus-4-7']);

@@ -125,14 +125,24 @@ export async function createClaudeProvider(dataDir: string, logger: Logger, env:
  */
 export function withExtraClaudeModels(models: CatalogModel[], extraIds: readonly string[]): CatalogModel[] {
   const known = new Set(models.map(model => model.id));
-  // The window decides the wire id: 1M becomes `<id>[1m]`, which subscriptions bill separately for older
-  // models ("Usage credits required for 1M context"). Claude Code did not offer these ids, so request the
-  // standard window that every plan includes; discovered models keep their own window.
-  return [...models, ...mapClaudeModels(extraIds.filter(id => !known.has(id)).map(value => ({ value })))
-    .map(model => ({ ...model, contextWindow: Math.min(model.contextWindow || CLAUDE_STANDARD_CONTEXT, CLAUDE_STANDARD_CONTEXT) }))];
+  const result = [...models];
+  // The window decides the wire id: >= 1M becomes `<id>[1m]`. Some plans bill 1M on older models as usage
+  // credits ("Usage credits required for 1M context": Opus 4.6 on 2026-11-30, while Opus 4.8 [1m] worked),
+  // so extras use the standard 200K window unless the owner asks for 1M with a `[1m]` suffix.
+  // Discovered models keep their own window.
+  for (const extra of extraIds) {
+    const id = extra.replace(/\[1m\]$/, '');
+    if (known.has(id)) continue;
+    const model = mapClaudeModels([{ value: id }])[0];
+    if (!model) continue;
+    known.add(id);
+    result.push({ ...model, contextWindow: extra.endsWith('[1m]') ? CLAUDE_LONG_CONTEXT : CLAUDE_STANDARD_CONTEXT });
+  }
+  return result;
 }
 
 const CLAUDE_STANDARD_CONTEXT = 200_000;
+const CLAUDE_LONG_CONTEXT = 1_000_000;
 
 const VERSIONED_NAME = /^(?:Claude\s+)?([A-Za-z]+)\s+(\d+)(?:\.(\d+))?(?![\w.])/;
 

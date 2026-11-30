@@ -83,17 +83,17 @@ describe('host commands and configuration', () => {
   it('defaults extra Claude model ids and lets an instance replace or clear them', async () => {
     const profile = path.join(root, 'claude-extra-models');
     const result = capture();
-    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-4-8', 'claude-opus-4-6']);
-    expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', 'claude-opus-5, claude-sonnet-5'], result.deps)).toBe(0);
-    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-5', 'claude-sonnet-5']);
-    for (const invalid of ['opus', 'claude-opus4-6[1m]', 'claude-opus-4-8,claude-opus-4-8', 'claude-Opus-4-8']) {
+    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-4-8[1m]', 'claude-opus-4-6']);
+    expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', 'claude-opus-5[1m], claude-sonnet-5'], result.deps)).toBe(0);
+    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-5[1m]', 'claude-sonnet-5']);
+    for (const invalid of ['opus', 'claude-opus-4-6[2m]', 'claude-opus-4-8,claude-opus-4-8[1m]', 'claude-Opus-4-8']) {
       expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', invalid], result.deps)).toBe(1);
-      expect((await readConfig(profile)).overrides).toEqual({ claudeExtraModels: ['claude-opus-5', 'claude-sonnet-5'] });
+      expect((await readConfig(profile)).overrides).toEqual({ claudeExtraModels: ['claude-opus-5[1m]', 'claude-sonnet-5'] });
     }
     expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', ''], result.deps)).toBe(0);
     expect((await readConfig(profile)).effective.claudeExtraModels).toEqual([]);
     expect(await runCli(['--data-dir', profile, 'config', 'reset', 'claudeExtraModels'], result.deps)).toBe(0);
-    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-4-8', 'claude-opus-4-6']);
+    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-4-8[1m]', 'claude-opus-4-6']);
   });
   it('preserves corrupt config and refuses unsupported permission modes', async () => {
     const profile = path.join(root, 'corrupt');

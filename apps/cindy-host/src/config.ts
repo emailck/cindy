@@ -22,7 +22,9 @@ export interface HostConfig {
   /**
    * Claude model ids offered in addition to the discovered list. Claude Code lists only its compiled
    * aliases while telemetry (and with it feature flags) is off, yet accepts other model ids when named
-   * explicitly. Unset uses DEFAULT_CLAUDE_EXTRA_MODELS (so an image update applies on restart);
+   * explicitly. A `[1m]` suffix requests the 1M window; without it the standard 200K window is used,
+   * because some plans bill 1M on older models as usage credits (Opus 4.6 does, Opus 4.8 does not).
+   * Unset uses DEFAULT_CLAUDE_EXTRA_MODELS (so an image update applies on restart);
    * an override replaces it per instance and an empty list offers none. Ids the account cannot use
    * fail when selected.
    */
@@ -30,10 +32,10 @@ export interface HostConfig {
 }
 export type HostConfigOverrides = Partial<HostConfig>;
 export const CONFIG_KEYS = ['remoteAccessEnabled', 'permissionMode', 'deviceName', 'idleMinutes', 'claudeExtraModels'] as const;
-const CLAUDE_MODEL_ID = /^claude-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const CLAUDE_MODEL_ID = /^claude-[a-z0-9]+(?:-[a-z0-9]+)*(?:\[1m\])?$/;
 const CLAUDE_EXTRA_MODELS_MAX = 32;
 /** Shipped with the image; available to current Claude subscription plans when named explicitly. */
-export const DEFAULT_CLAUDE_EXTRA_MODELS: readonly string[] = ['claude-opus-4-8', 'claude-opus-4-6'];
+export const DEFAULT_CLAUDE_EXTRA_MODELS: readonly string[] = ['claude-opus-4-8[1m]', 'claude-opus-4-6'];
 
 function isMissing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 async function assertOutsideGitTree(directory: string): Promise<void> {
@@ -86,9 +88,10 @@ function validateOverrides(value: unknown): HostConfigOverrides {
   }
   if ('claudeExtraModels' in record) {
     const ids = record.claudeExtraModels;
-    if (!Array.isArray(ids) || ids.length > CLAUDE_EXTRA_MODELS_MAX || new Set(ids).size !== ids.length
-      || !ids.every(id => typeof id === 'string' && id.length <= 64 && CLAUDE_MODEL_ID.test(id))) {
-      throw new HostCliError('INVALID_CONFIG', `claudeExtraModels must be up to ${CLAUDE_EXTRA_MODELS_MAX} distinct Claude model ids such as claude-opus-4-8, separated by commas (empty offers none).`);
+    if (!Array.isArray(ids) || ids.length > CLAUDE_EXTRA_MODELS_MAX
+      || !ids.every(id => typeof id === 'string' && id.length <= 68 && CLAUDE_MODEL_ID.test(id))
+      || new Set(ids.map(id => (id as string).replace(/\[1m\]$/, ''))).size !== ids.length) {
+      throw new HostCliError('INVALID_CONFIG', `claudeExtraModels must be up to ${CLAUDE_EXTRA_MODELS_MAX} distinct Claude model ids such as claude-opus-4-6 or claude-opus-4-8[1m] (1M window), separated by commas (empty offers none).`);
     }
   }
   return { ...record } as HostConfigOverrides;
