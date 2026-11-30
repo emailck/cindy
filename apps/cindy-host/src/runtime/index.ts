@@ -46,7 +46,8 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
   const owner = options.auth.captureOwner();
   const storageScope = options.auth.storageScope();
   if (!owner || !storageScope) throw new Error('Cindy authentication owner is unavailable.');
-  const provider = await (options.createProvider ?? createProvider)(context.dataDir, logger, options.env);
+  const provider = await (options.createProvider ?? createProvider)(context.dataDir, logger, options.env,
+    { claudeExtraModels: context.config.claudeExtraModels });
   let active = false;
   let enabled = context.config.remoteAccessEnabled;
   let authenticated = true;

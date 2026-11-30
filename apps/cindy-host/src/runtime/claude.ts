@@ -23,7 +23,8 @@ export function claudeProviderSettings(env: NodeJS.ProcessEnv = process.env): Cl
 }
 
 /** Native auth stays in Claude's credential store; only its public status is read. */
-export async function createClaudeProvider(dataDir: string, logger: Logger, env: NodeJS.ProcessEnv = process.env) {
+export async function createClaudeProvider(dataDir: string, logger: Logger, env: NodeJS.ProcessEnv = process.env,
+  options: { extraModels?: readonly string[] } = {}) {
   // Injected env supplies provider settings only. Status and SDK share the ambient execution identity.
   const nativeExecutionEnv = cleanProcessEnv(process.env);
   env = {
@@ -89,25 +90,15 @@ export async function createClaudeProvider(dataDir: string, logger: Logger, env:
     models = mapClaudeModels(entries);
   }
   if (!models.length) throw new Error('Claude returned no supported models. Check native CLI authentication and model discovery.');
-  const state = createClaudeModelState(models, list => makeAgent(list.map(model => ({ id: model.id, displayName: model.name,
+  models = withExtraClaudeModels(models, options.extraModels ?? []);
+  const agent = makeAgent(models.map(model => ({ id: model.id, displayName: model.name,
     contextWindow: model.contextWindow ?? 0, efforts: model.efforts, defaultEffort: model.defaultEffort,
     supportsFastMode: model.supportsFastMode,
-  }))));
-  // Native only: the subscription directory is server-driven. The probe runs in a clean directory without
-  // the session whitelist, so it sees the account's full list; session-init captures are whitelist-filtered
-  // echoes of the current list and are deliberately not used. Throttled and fire-and-forget: the read that
-  // notices a stale list answers with the current one, the next read sees the refresh.
-  let checkedAt = Date.now();
-  let probing = false;
-  const refreshModels = () => {
-    if (settings.auth !== 'native' || probing || Date.now() - checkedAt < CLAUDE_MODEL_REFRESH_MS) return;
-    probing = true; checkedAt = Date.now();
-    void state.agent.refreshLocalModels({ onSupportedModels: raw => { state.apply(raw); } })
-      .catch(() => false).finally(() => { probing = false; });
-  };
+  })));
+  const modelIds = new Set(models.map(model => model.id));
   return {
-    kind: 'claude-code' as const, id, get agent() { return state.agent; }, modelIds: state.modelIds,
-    sharing: settings.auth === 'native' ? createNativeClaudeSharing(id, state.modelIds, async () => (await auth.getState()).authenticated) : undefined,
+    kind: 'claude-code' as const, id, agent, modelIds,
+    sharing: settings.auth === 'native' ? createNativeClaudeSharing(id, modelIds, async () => (await auth.getState()).authenticated) : undefined,
     readQuota: async () => settings.auth === 'native' ? readClaudeQuota(settings.binary, dataDir) : emptyQuota('unsupported'),
     // Same-account settings/quota cards (Desktop `maker:usage:claude-subscription`); API keys have no plan.
     readSubscriptionUsage: settings.auth === 'native'
@@ -116,57 +107,25 @@ export async function createClaudeProvider(dataDir: string, logger: Logger, env:
     dispose: async () => {},
     async isAuthenticated() { return (await auth.getState()).authenticated; },
     view(enabled: boolean) {
-      // Model-list reads (provider list, capabilities, a guest's refresh) are when a stale list is seen.
-      refreshModels();
       return { id, name: settings.auth === 'native' ? catalog.name : 'Anthropic API', source: catalog.source,
         agents: ['claude-code'], auth: { method: settings.auth === 'native' ? 'oauth' : 'api-key' },
-        models: { 'claude-code': state.models }, connected: true, remoteInvocationEnabled: enabled,
+        models: { 'claude-code': models }, connected: true, remoteInvocationEnabled: enabled,
         routing: {},
       };
     },
   };
 }
 
-/** Claude Code refreshes its server-side model directory on its own schedule; re-probe at most this often. */
-const CLAUDE_MODEL_REFRESH_MS = 15 * 60_000;
-
 /**
- * Live Claude model list. Claude Code's directory is server-driven (cached under ~/.claude/cache/model-catalog)
- * and changes while `serve` runs; the host used to keep its startup snapshot, so guests of a host started on
- * 2026-11-20 still saw that day's four aliases on 11-30. Sessions already started keep their agent; new
- * sessions get an agent whose Claude Code whitelist matches the new list. `modelIds` changes in place because
- * share bindings hold it for live model admission. Empty and degenerate snapshots keep the current list.
+ * Owner-configured ids (`claudeExtraModels`) appended after the discovered list. Cindy runs Claude Code with
+ * DISABLE_TELEMETRY=1, which also disables feature flags, so supportedModels() returns only the compiled
+ * aliases (anthropics/claude-code#105923); other ids still work when named explicitly. Each extra becomes
+ * a regular member: advertised to guests, in the session whitelist and in share admission. Discovered
+ * entries keep their place and data; names and metadata of extras come from the same mapper.
  */
-export function createClaudeModelState<Agent>(initial: CatalogModel[], build: (models: CatalogModel[]) => Agent) {
-  let models = initial;
-  let agent = build(initial);
-  const modelIds = new Set(initial.map(model => model.id));
-  return {
-    modelIds,
-    get models() { return models; },
-    get agent() { return agent; },
-    /** Applies a raw SDK `supportedModels()` snapshot; true when the advertised list changed. */
-    apply(raw: unknown[]): boolean {
-      const next = mapClaudeModels(raw);
-      if (!next.length || isDegenerateShrink(models.length, next.length)) return false;
-      if (JSON.stringify(next) === JSON.stringify(models)) return false;
-      models = next;
-      agent = build(next);
-      modelIds.clear();
-      for (const model of next) modelIds.add(model.id);
-      return true;
-    },
-  };
-}
-
-/**
- * A successful snapshot that drops 2+ models at once and falls below half of the current list is treated
- * as a degenerate response and not applied; removing one model at a time is always accepted. Same rule as
- * the official Desktop's Anthropic discovery (isDegenerateModelListShrink), kept local to the CLI host.
- */
-function isDegenerateShrink(previous: number, next: number): boolean {
-  if (previous === 0 || next >= previous || previous - next <= 1) return false;
-  return next < Math.max(2, Math.ceil(previous / 2));
+export function withExtraClaudeModels(models: CatalogModel[], extraIds: readonly string[]): CatalogModel[] {
+  const known = new Set(models.map(model => model.id));
+  return [...models, ...mapClaudeModels(extraIds.filter(id => !known.has(id)).map(value => ({ value })))];
 }
 
 const VERSIONED_NAME = /^(?:Claude\s+)?([A-Za-z]+)\s+(\d+)(?:\.(\d+))?(?![\w.])/;

@@ -19,9 +19,17 @@ export interface HostConfig {
   deviceName: string;
   /** Minutes before reclaiming an idle Agent; 0 disables idle reclamation. */
   idleMinutes?: number;
+  /**
+   * Claude model ids offered in addition to the discovered list. Claude Code lists only its compiled
+   * aliases while telemetry (and with it feature flags) is off, yet accepts other model ids when named
+   * explicitly. The owner chooses these per account; ids the account cannot use fail when selected.
+   */
+  claudeExtraModels?: string[];
 }
 export type HostConfigOverrides = Partial<HostConfig>;
-export const CONFIG_KEYS = ['remoteAccessEnabled', 'permissionMode', 'deviceName', 'idleMinutes'] as const;
+export const CONFIG_KEYS = ['remoteAccessEnabled', 'permissionMode', 'deviceName', 'idleMinutes', 'claudeExtraModels'] as const;
+const CLAUDE_MODEL_ID = /^claude-[a-z0-9]+(?:-[a-z0-9]+)*$/;
+const CLAUDE_EXTRA_MODELS_MAX = 32;
 
 function isMissing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 async function assertOutsideGitTree(directory: string): Promise<void> {
@@ -72,6 +80,13 @@ function validateOverrides(value: unknown): HostConfigOverrides {
   if ('idleMinutes' in record && !isRemoteAgentLimitsPatch({ idleMinutes: record.idleMinutes })) {
     throw new HostCliError('INVALID_CONFIG', `idleMinutes must be an integer from 0 to ${REMOTE_AGENT_IDLE_MINUTES_MAX} (0 disables idle reclamation).`);
   }
+  if ('claudeExtraModels' in record) {
+    const ids = record.claudeExtraModels;
+    if (!Array.isArray(ids) || !ids.length || ids.length > CLAUDE_EXTRA_MODELS_MAX || new Set(ids).size !== ids.length
+      || !ids.every(id => typeof id === 'string' && id.length <= 64 && CLAUDE_MODEL_ID.test(id))) {
+      throw new HostCliError('INVALID_CONFIG', `claudeExtraModels must be 1–${CLAUDE_EXTRA_MODELS_MAX} distinct Claude model ids such as claude-opus-4-8, separated by commas.`);
+    }
+  }
   return { ...record } as HostConfigOverrides;
 }
 
@@ -114,6 +129,8 @@ export async function updateConfig(dataDir: string, key: string, value: string |
       next[key] = value === 'true';
     } else if (key === 'idleMinutes') {
       next[key] = value.trim() ? Number(value) : NaN;
+    } else if (key === 'claudeExtraModels') {
+      next[key] = value.split(',').map(id => id.trim()).filter(Boolean);
     } else next[key] = value;
     validateOverrides(next);
     const output = await open(temporary, 'wx', 0o600);

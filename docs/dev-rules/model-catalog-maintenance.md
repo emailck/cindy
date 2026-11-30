@@ -235,9 +235,11 @@ Registry 尚未登记的新版本照样显示（资料用未知模型默认值�
 CLI 提供端（`apps/cindy-host`）按同一份 SDK 清单向官方 Desktop 投影分享的 Claude 模型，有两处
 不同，只在提供端实现、不依赖 Desktop 改动：Claude Code 2.1.321 起简称的版本写在 displayName
 （“Sonnet 5.5”），说明不再带版本——说明里**完全没有版本**时读同系列简称的 displayName
-（`default` 不读；说明写了别的系列仍放弃）；服务运行期间清单不再只取启动时一次，模型清单被读取
-且距上次探测超过 15 分钟时在后台用空目录、无白名单的空闲 Query 重探，按 Desktop 同一条骤减
-护栏应用，新会话换用新清单的 agent，分享准入集合原地更新（会话 init 捕获受白名单过滤，不使用）。
+（`default` 不读；说明写了别的系列仍放弃）。Cindy 以 `DISABLE_TELEMETRY=1` 运行 Claude Code，
+这同时关掉功能开关，`supportedModels()` 只剩内置简称（anthropics/claude-code#105923，实测 14 → 5），
+服务端目录里的旧型号不出现但按 id 指定仍可用；提供端不为发现而开遥测，由主人按账号配置
+`claudeExtraModels`（逗号分隔的 `claude-*` id，重启 serve 生效）追加在发现清单之后，与发现的型号
+一样进入访客清单、会话白名单与分享准入。宿主无法核验账号是否有权使用这些型号，填错的型号在选用时报错。
 xAI 保留 Registry 声明顺序，XD 以 Gateway `/models` 为准，均不受此规则影响。
 第三方 API key 连接（MiMo、Kimi Code 等预设及自定义端点）没有 sortOrder，按连接配置里的
 顺序排：首次添加用接口返回的顺序；之后刷新发现的新型号排在已有型号之前（保持接口返回的

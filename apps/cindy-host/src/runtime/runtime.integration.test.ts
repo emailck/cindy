@@ -27,7 +27,7 @@ import { HOST_ENDPOINTS } from '../config';
 import { createCliHost } from './index';
 import { mapCodexModels, createNativeCodexAuth, createCodexProvider } from './codex';
 import type { CodexModelListItem } from '@cindy/maker-core';
-import { quietRuntimeLogger, mapClaudeModels, createNativeClaudeSharing, createClaudeProvider, createClaudeModelState } from './claude';
+import { quietRuntimeLogger, mapClaudeModels, createNativeClaudeSharing, createClaudeProvider } from './claude';
 import { startupDiagnostics } from './startupDiagnostics';
 import { createClaudeSubscriptionUsageReader } from './claude-subscription-usage';
 import type { ClaudeRateLimitsRead } from './claude-quota';
@@ -304,9 +304,15 @@ describe('Node provider host', () => {
     const settings = { CINDY_HOST_CLAUDE_BINARY: process.execPath, CINDY_HOST_CLAUDE_AUTH: 'api-key',
       ANTHROPIC_API_KEY: 'invalid-fixture-api-key', ANTHROPIC_BASE_URL: 'http://claude-api.invalid' };
     try {
-      const provider = await createClaudeProvider(dir, quietRuntimeLogger(), settings);
-      try { expect([...provider.modelIds]).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6']); }
-      finally { await provider.dispose(); }
+      // claudeExtraModels: Claude Code hides non-compiled models while telemetry is off, so owners add ids
+      // explicitly. Extras follow the discovered list, an already discovered id is not duplicated, and an
+      // extra is advertised by name and admitted for sessions and shares like a discovered model.
+      const provider = await createClaudeProvider(dir, quietRuntimeLogger(), settings, { extraModels: ['claude-opus-4-8', 'claude-opus-4-7'] });
+      try {
+        expect([...provider.modelIds]).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-opus-4-8']);
+        expect(provider.view(true).models['claude-code'].at(-1)).toMatchObject({ id: 'claude-opus-4-8', name: 'Opus 4.8' });
+        expect(provider.agent.capabilities.availableModels.map(model => model.id)).toContain('claude-opus-4-8');
+      } finally { await provider.dispose(); }
       expect(requests.map(req => req.url)).toEqual(['http://claude-api.invalid/v1/models?limit=100',
         'http://claude-api.invalid/v1/models?limit=100&after_id=claude-opus-4-7']);
       expect(requests.every(req => req.auth === `Basic ${Buffer.from('fake:invalid-secret').toString('base64')}`
@@ -715,31 +721,6 @@ describe('Node provider host', () => {
     ]);
     expect(mapped.map(model => model.id)).toEqual(['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-opus-4-8']);
     expect(mapped.find(model => model.id === 'claude-fable-5-2')?.name).toBe('Fable 5.2');
-  });
-
-  // A host started on 2026-11-20 still advertised that day's four aliases on 11-30 although Claude Code
-  // had since reported 14 models: the list was read once at startup. Production state object used by
-  // createClaudeProvider (its native probe needs a real Claude login, so wiring is checked on a host).
-  // Observable: advertised list, the live share admission set and a rebuilt agent for new sessions;
-  // degenerate and unchanged snapshots keep the current agent.
-  it('applies later Claude model snapshots to the advertised list and live share admission', async () => {
-    const snapshot = (entries: Array<[string, string]>) => entries.map(([value, displayName]) => ({ value, displayName }));
-    const built: string[][] = [];
-    const state = createClaudeModelState(mapClaudeModels(snapshot([['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'],
-      ['claude-haiku-5-5', 'Haiku 5.5'], ['claude-fable-5-2', 'Fable 5.2']])), models => { built.push(models.map(model => model.id)); return built.length; });
-    const binding = (await createNativeClaudeSharing('anthropic', state.modelIds, async () => true).bind({
-      kind: 'claude-code', providerId: 'anthropic', hostSessionId: 'host', sessionId: 'guest', controller: 'member', isCurrent: () => true }))!;
-    expect(await binding.allowsModel('claude-opus-4-8')).toBe(false);
-    const later = snapshot([['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5'],
-      ['claude-fable-5-2', 'Fable 5.2'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-opus-4-8', 'Opus 4.8']]);
-    expect(state.apply(later)).toBe(true);
-    expect(state.models.map(model => model.id)).toContain('claude-opus-4-8');
-    expect(await binding.allowsModel('claude-opus-4-8')).toBe(true);
-    expect(state.agent).toBe(2);
-    expect(state.apply(later)).toBe(false);
-    expect(state.apply(snapshot([['claude-opus-5-5', 'Opus 5.5']]))).toBe(false);
-    expect(state.apply([])).toBe(false);
-    expect([state.agent, state.models.length, built.length]).toEqual([2, 6, 2]);
   });
 
   it.each(['claude-code', 'codex'] as const)('routes %s sessions through desktop tunnel with permission preservation and cleanup', async kind => {
