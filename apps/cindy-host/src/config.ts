@@ -22,7 +22,9 @@ export interface HostConfig {
   /**
    * Claude model ids offered in addition to the discovered list. Claude Code lists only its compiled
    * aliases while telemetry (and with it feature flags) is off, yet accepts other model ids when named
-   * explicitly. The owner chooses these per account; ids the account cannot use fail when selected.
+   * explicitly. Unset uses DEFAULT_CLAUDE_EXTRA_MODELS (so an image update applies on restart);
+   * an override replaces it per instance and an empty list offers none. Ids the account cannot use
+   * fail when selected.
    */
   claudeExtraModels?: string[];
 }
@@ -30,6 +32,8 @@ export type HostConfigOverrides = Partial<HostConfig>;
 export const CONFIG_KEYS = ['remoteAccessEnabled', 'permissionMode', 'deviceName', 'idleMinutes', 'claudeExtraModels'] as const;
 const CLAUDE_MODEL_ID = /^claude-[a-z0-9]+(?:-[a-z0-9]+)*$/;
 const CLAUDE_EXTRA_MODELS_MAX = 32;
+/** Shipped with the image; available to current Claude subscription plans when named explicitly. */
+export const DEFAULT_CLAUDE_EXTRA_MODELS: readonly string[] = ['claude-opus-4-8', 'claude-opus-4-6'];
 
 function isMissing(error: unknown): boolean { return (error as NodeJS.ErrnoException).code === 'ENOENT'; }
 async function assertOutsideGitTree(directory: string): Promise<void> {
@@ -82,9 +86,9 @@ function validateOverrides(value: unknown): HostConfigOverrides {
   }
   if ('claudeExtraModels' in record) {
     const ids = record.claudeExtraModels;
-    if (!Array.isArray(ids) || !ids.length || ids.length > CLAUDE_EXTRA_MODELS_MAX || new Set(ids).size !== ids.length
+    if (!Array.isArray(ids) || ids.length > CLAUDE_EXTRA_MODELS_MAX || new Set(ids).size !== ids.length
       || !ids.every(id => typeof id === 'string' && id.length <= 64 && CLAUDE_MODEL_ID.test(id))) {
-      throw new HostCliError('INVALID_CONFIG', `claudeExtraModels must be 1–${CLAUDE_EXTRA_MODELS_MAX} distinct Claude model ids such as claude-opus-4-8, separated by commas.`);
+      throw new HostCliError('INVALID_CONFIG', `claudeExtraModels must be up to ${CLAUDE_EXTRA_MODELS_MAX} distinct Claude model ids such as claude-opus-4-8, separated by commas (empty offers none).`);
     }
   }
   return { ...record } as HostConfigOverrides;
@@ -107,7 +111,7 @@ export async function readConfig(dataDir: string): Promise<{ overrides: HostConf
     else if (error instanceof HostCliError) throw error;
     else throw new HostCliError('INVALID_CONFIG', 'Cannot read configuration. The original file has been preserved.');
   }
-  return { overrides, effective: { remoteAccessEnabled: false, permissionMode: 'full-access', deviceName: hostname(), idleMinutes: DEFAULT_REMOTE_AGENT_LIMITS.idleMinutes, ...overrides } };
+  return { overrides, effective: { remoteAccessEnabled: false, permissionMode: 'full-access', deviceName: hostname(), idleMinutes: DEFAULT_REMOTE_AGENT_LIMITS.idleMinutes, claudeExtraModels: [...DEFAULT_CLAUDE_EXTRA_MODELS], ...overrides } };
 }
 
 /** Lock + atomic replace; preserve malformed files rather than silently resetting user choices. */

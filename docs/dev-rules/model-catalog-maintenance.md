@@ -237,9 +237,11 @@ CLI 提供端（`apps/cindy-host`）按同一份 SDK 清单向官方 Desktop 投
 （“Sonnet 5.5”），说明不再带版本——说明里**完全没有版本**时读同系列简称的 displayName
 （`default` 不读；说明写了别的系列仍放弃）。Cindy 以 `DISABLE_TELEMETRY=1` 运行 Claude Code，
 这同时关掉功能开关，`supportedModels()` 只剩内置简称（anthropics/claude-code#105923，实测 14 → 5），
-服务端目录里的旧型号不出现但按 id 指定仍可用；提供端不为发现而开遥测，由主人按账号配置
-`claudeExtraModels`（逗号分隔的 `claude-*` id，重启 serve 生效）追加在发现清单之后，与发现的型号
-一样进入访客清单、会话白名单与分享准入。宿主无法核验账号是否有权使用这些型号，填错的型号在选用时报错。
+服务端目录里的旧型号不出现但按 id 指定仍可用；提供端不为发现而开遥测，而是在发现清单之后追加
+`claudeExtraModels`：镜像内置默认列表（`DEFAULT_CLAUDE_EXTRA_MODELS`，目前 Opus 4.8、Opus 4.6），
+管理页重启实例即生效；单个实例可用 `config set claudeExtraModels` 覆盖（逗号分隔，空值表示不追加）。
+追加的型号与发现的型号一样进入访客清单、会话白名单与分享准入。宿主无法核验账号是否有权使用
+这些型号，账号用不了的型号在选用时报错。
 xAI 保留 Registry 声明顺序，XD 以 Gateway `/models` 为准，均不受此规则影响。
 第三方 API key 连接（MiMo、Kimi Code 等预设及自定义端点）没有 sortOrder，按连接配置里的
 顺序排：首次添加用接口返回的顺序；之后刷新发现的新型号排在已有型号之前（保持接口返回的

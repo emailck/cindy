@@ -54,7 +54,8 @@ Commands:
 
 Configuration keys: remoteAccessEnabled (true|false), permissionMode (full-access), deviceName,
 idleMinutes (0–1440; default 30; 0 disables idle reclamation),
-claudeExtraModels (comma-separated Claude model ids offered besides the discovered list; restart serve to apply).
+claudeExtraModels (comma-separated Claude model ids offered besides the discovered list; default
+claude-opus-4-8,claude-opus-4-6; empty offers none; restart serve to apply).
 Data directory: --data-dir or CINDY_HOST_DATA_DIR; required outside Git workspaces.
 The build connects to Cindy services; tokens and passwords are never configuration values.
 Full access is the fallback when desktop permissions are omitted; explicit desktop permissions win.

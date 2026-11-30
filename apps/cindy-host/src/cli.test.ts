@@ -77,19 +77,23 @@ describe('host commands and configuration', () => {
     await writeFile(path.join(profile, 'config.json'), JSON.stringify({ idleMinutes: '0' }));
     await expect(readConfig(profile)).rejects.toMatchObject({ code: 'INVALID_CONFIG' });
   });
-  // Unit: owners list extra Claude ids because Claude Code hides non-compiled models with telemetry off.
-  // Comma input is stored as a list; malformed, duplicate or bracketed ids are refused without data loss.
-  it('stores extra Claude model ids from a comma list and refuses malformed ids', async () => {
+  // Unit: Claude Code hides non-compiled models with telemetry off, so the image ships default extra ids
+  // that apply on a plain restart; an instance may replace them (comma list) or offer none (empty).
+  // Malformed, duplicate or bracketed ids are refused without changing the saved choice.
+  it('defaults extra Claude model ids and lets an instance replace or clear them', async () => {
     const profile = path.join(root, 'claude-extra-models');
     const result = capture();
-    expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', 'claude-opus-4-8, claude-opus-4-6'], result.deps)).toBe(0);
     expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-4-8', 'claude-opus-4-6']);
-    for (const invalid of ['', 'opus', 'claude-opus4-6[1m]', 'claude-opus-4-8,claude-opus-4-8', 'claude-Opus-4-8']) {
+    expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', 'claude-opus-5, claude-sonnet-5'], result.deps)).toBe(0);
+    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-5', 'claude-sonnet-5']);
+    for (const invalid of ['opus', 'claude-opus4-6[1m]', 'claude-opus-4-8,claude-opus-4-8', 'claude-Opus-4-8']) {
       expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', invalid], result.deps)).toBe(1);
-      expect((await readConfig(profile)).overrides).toEqual({ claudeExtraModels: ['claude-opus-4-8', 'claude-opus-4-6'] });
+      expect((await readConfig(profile)).overrides).toEqual({ claudeExtraModels: ['claude-opus-5', 'claude-sonnet-5'] });
     }
+    expect(await runCli(['--data-dir', profile, 'config', 'set', 'claudeExtraModels', ''], result.deps)).toBe(0);
+    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual([]);
     expect(await runCli(['--data-dir', profile, 'config', 'reset', 'claudeExtraModels'], result.deps)).toBe(0);
-    expect((await readConfig(profile)).effective.claudeExtraModels).toBeUndefined();
+    expect((await readConfig(profile)).effective.claudeExtraModels).toEqual(['claude-opus-4-8', 'claude-opus-4-6']);
   });
   it('preserves corrupt config and refuses unsupported permission modes', async () => {
     const profile = path.join(root, 'corrupt');
