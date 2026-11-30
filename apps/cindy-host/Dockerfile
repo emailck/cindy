@@ -1,8 +1,29 @@
-FROM node:22.22.0-bookworm-slim AS build
+# Layers are ordered by how often they change so an update ships only what changed:
+# system → launcher → Codex → Claude Code → runtime dependencies → host bundle (~7 MB).
+# The agent binaries (~840 MB) depend only on their pinned versions and installers, not on
+# host source, so source edits reuse the cached layers and identical layer digests.
+FROM node:22.22.0-bookworm-slim AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 make g++ git \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
 RUN corepack enable
+
+# Pinned agent binaries. Inputs: the installer scripts, tools/<kind>/latest.json and the endpoint
+# manifests used by the CDN fallback (all Node built-ins, no workspace install needed).
+FROM toolchain AS agents
+COPY scripts/ensure-agent-binaries.mjs scripts/agent-binary-cdn-fallback.mjs ./scripts/
+COPY scripts/shared/client-endpoint-build-env.mjs ./scripts/shared/
+COPY tools/shared ./tools/shared
+COPY tools/claude/latest.json tools/claude/update.mjs ./tools/claude/
+COPY tools/codex-package/latest.json tools/codex-package/update.mjs tools/codex-package/codex-path-launcher.sh ./tools/codex-package/
+COPY config/endpoint.global.json config/endpoint.json config/endpoint-manifest-mirrors.json ./config/
+RUN node scripts/ensure-agent-binaries.mjs --kinds=codex \
+    && node scripts/ensure-agent-binaries.mjs --kinds=claude \
+    && mkdir -p /agents/codex /agents/claude \
+    && cp -a apps/codex-package-bin/linux-$(node -p process.arch)/. /agents/codex/ \
+    && cp apps/claude-code-bin/linux-$(node -p process.arch)/claude /agents/claude/claude
+
+FROM toolchain AS build
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY dependency-patches ./dependency-patches
 COPY packages ./packages
@@ -12,15 +33,15 @@ COPY config/endpoint.global.json config/endpoint.json config/endpoint-manifest-m
 COPY apps/cindy-host ./apps/cindy-host
 ENV XDT_SKIP_AGENT_BIN_INSTALL=1 ELECTRON_SKIP_BINARY_DOWNLOAD=1
 RUN pnpm install --filter @cindy/host... --frozen-lockfile --prod=false \
-    && pnpm --filter @cindy/host build \
-    && pnpm install:codex \
-    && pnpm install:claude
-RUN cd apps/cindy-host && node -e 'const fs=require("node:fs"); fs.mkdirSync("/runtime",{recursive:true}); const dependencies={}; for(const name of ["@napi-rs/keyring","better-sqlite3","sharp"]) dependencies[name]=name==="sharp"?require(name).versions.sharp:require(name+"/package.json").version; fs.writeFileSync("/runtime/package.json",JSON.stringify({private:true,dependencies}));' \
-    && npm install --prefix /runtime --omit=dev
-RUN mkdir -p /runtime/dist /runtime/codex /runtime/claude \
-    && cp apps/cindy-host/dist/cli.cjs /runtime/dist/cli.cjs \
-    && cp -a apps/codex-package-bin/linux-$(node -p process.arch)/. /runtime/codex/ \
-    && cp apps/claude-code-bin/linux-$(node -p process.arch)/claude /runtime/claude/claude
+    && pnpm --filter @cindy/host build
+# Only the native runtime dependency versions and the bundle leave this stage.
+RUN cd apps/cindy-host && node -e 'const fs=require("node:fs"); fs.mkdirSync("/runtime/dist",{recursive:true}); const dependencies={}; for(const name of ["@napi-rs/keyring","better-sqlite3","sharp"]) dependencies[name]=name==="sharp"?require(name).versions.sharp:require(name+"/package.json").version; fs.writeFileSync("/runtime/package.json",JSON.stringify({private:true,dependencies}));' \
+    && cp dist/cli.cjs /runtime/dist/cli.cjs
+
+# Re-runs only when the dependency versions in package.json change.
+FROM toolchain AS runtime-deps
+COPY --from=build /runtime/package.json /runtime/package.json
+RUN npm install --prefix /runtime --omit=dev
 
 FROM node:22.22.0-bookworm-slim
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git libsecret-1-0 locales tzdata \
@@ -30,12 +51,15 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-ins
     && rm -rf /var/lib/apt/lists/*
 ENV TZ=America/Los_Angeles LANG=en_US.UTF-8 LANGUAGE=en_US:en LC_ALL=en_US.UTF-8
 WORKDIR /opt/cindy-host
-COPY --from=build /runtime ./
 RUN printf '#!/bin/sh\nexec node /opt/cindy-host/dist/cli.cjs "$@"\n' > /usr/local/bin/cindy-host \
     && chmod 755 /usr/local/bin/cindy-host \
     && mkdir -p /var/lib/cindy-host /var/lib/cindy-codex \
     && chown node:node /var/lib/cindy-host /var/lib/cindy-codex \
     && chmod 700 /var/lib/cindy-host /var/lib/cindy-codex
+COPY --from=agents /agents/codex ./codex
+COPY --from=agents /agents/claude ./claude
+COPY --from=runtime-deps /runtime/ ./
+COPY --from=build /runtime/dist ./dist
 ENV CINDY_HOST_DATA_DIR=/var/lib/cindy-host \
     CINDY_HOST_CREDENTIAL_STORE=file \
     CINDY_HOST_AGENT=codex \
