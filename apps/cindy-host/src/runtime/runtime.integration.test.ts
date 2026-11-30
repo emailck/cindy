@@ -27,7 +27,7 @@ import { HOST_ENDPOINTS } from '../config';
 import { createCliHost } from './index';
 import { mapCodexModels, createNativeCodexAuth, createCodexProvider } from './codex';
 import type { CodexModelListItem } from '@cindy/maker-core';
-import { quietRuntimeLogger, mapClaudeModels, createNativeClaudeSharing, createClaudeProvider } from './claude';
+import { quietRuntimeLogger, mapClaudeModels, createNativeClaudeSharing, createClaudeProvider, createClaudeModelState } from './claude';
 import { startupDiagnostics } from './startupDiagnostics';
 import { createClaudeSubscriptionUsageReader } from './claude-subscription-usage';
 import type { ClaudeRateLimitsRead } from './claude-quota';
@@ -697,6 +697,49 @@ describe('Node provider host', () => {
     expect(mapped.map(model => [model.id, model.name])).toEqual([
       ['claude-fable-5-2', 'Fable 5.2'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-nova-7', 'Nova 7'],
     ]);
+  });
+
+  // Claude Code 2.1.321 (probed on a running instance, 2026-11-30) moved alias versions from the
+  // description into displayName; the description-only resolver kept `default` and dropped Fable 5.2,
+  // Sonnet 5.5 and Haiku 5.5. A description naming a version still decides (a mismatch is skipped).
+  // Unit-level call of the production mapper; the existing alias test only has description versions.
+  it('resolves aliases whose version moved to displayName and still refuses mismatched families', () => {
+    const mapped = mapClaudeModels([
+      { value: 'default', displayName: 'Default (recommended)', description: 'Opus 5.5 · Best for everyday, complex tasks' },
+      { value: 'opus', displayName: 'Opus 5.5', description: 'For complex work and everyday tasks' },
+      { value: 'fable', displayName: 'Fable 5.2', description: 'For your toughest challenges' },
+      { value: 'sonnet', displayName: 'Sonnet 5.5', description: 'Most efficient for simpler tasks' },
+      { value: 'haiku', displayName: 'Opus 5.5', description: 'Fastest for quick answers' },
+      { value: 'haiku', displayName: 'Haiku 5.5', description: 'Sonnet 5 · Mislabelled' },
+      { value: 'claude-opus-4-8', displayName: 'Opus 4.8', description: 'Best for everyday, complex tasks' },
+    ]);
+    expect(mapped.map(model => model.id)).toEqual(['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5', 'claude-opus-4-8']);
+    expect(mapped.find(model => model.id === 'claude-fable-5-2')?.name).toBe('Fable 5.2');
+  });
+
+  // A host started on 2026-11-20 still advertised that day's four aliases on 11-30 although Claude Code
+  // had since reported 14 models: the list was read once at startup. Production state object used by
+  // createClaudeProvider (its native probe needs a real Claude login, so wiring is checked on a host).
+  // Observable: advertised list, the live share admission set and a rebuilt agent for new sessions;
+  // degenerate and unchanged snapshots keep the current agent.
+  it('applies later Claude model snapshots to the advertised list and live share admission', async () => {
+    const snapshot = (entries: Array<[string, string]>) => entries.map(([value, displayName]) => ({ value, displayName }));
+    const built: string[][] = [];
+    const state = createClaudeModelState(mapClaudeModels(snapshot([['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'],
+      ['claude-haiku-5-5', 'Haiku 5.5'], ['claude-fable-5-2', 'Fable 5.2']])), models => { built.push(models.map(model => model.id)); return built.length; });
+    const binding = (await createNativeClaudeSharing('anthropic', state.modelIds, async () => true).bind({
+      kind: 'claude-code', providerId: 'anthropic', hostSessionId: 'host', sessionId: 'guest', controller: 'member', isCurrent: () => true }))!;
+    expect(await binding.allowsModel('claude-opus-4-8')).toBe(false);
+    const later = snapshot([['claude-opus-5-5', 'Opus 5.5'], ['claude-sonnet-5-5', 'Sonnet 5.5'], ['claude-haiku-5-5', 'Haiku 5.5'],
+      ['claude-fable-5-2', 'Fable 5.2'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-opus-4-8', 'Opus 4.8']]);
+    expect(state.apply(later)).toBe(true);
+    expect(state.models.map(model => model.id)).toContain('claude-opus-4-8');
+    expect(await binding.allowsModel('claude-opus-4-8')).toBe(true);
+    expect(state.agent).toBe(2);
+    expect(state.apply(later)).toBe(false);
+    expect(state.apply(snapshot([['claude-opus-5-5', 'Opus 5.5']]))).toBe(false);
+    expect(state.apply([])).toBe(false);
+    expect([state.agent, state.models.length, built.length]).toEqual([2, 6, 2]);
   });
 
   it.each(['claude-code', 'codex'] as const)('routes %s sessions through desktop tunnel with permission preservation and cleanup', async kind => {
