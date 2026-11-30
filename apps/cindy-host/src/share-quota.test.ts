@@ -87,6 +87,26 @@ describe('CLI subscription quota sharing', () => {
     expect(claudeQuota({ five_hour: { utilization: 10, resets_at: '2030-01-01T00:00:00Z' }, seven_day: { utilization: 20 } }).windows.map(w => w.remainingPercent)).toEqual([90, 80]);
     expect(claudeQuota({ limits: [{ kind: 'weekly_all', percent: 30, resets_at: 2000 }, { kind: 'session', percent: 2, resets_at: 1 }] }, 1000).windows.map(w => w.remainingPercent)).toEqual([70]);
   });
+
+  // Guests of a CLI-hosted Claude share saw only 5h/week while Desktop-hosted shares also send
+  // per-model weekly windows (provider-sharing §7.5: reuse the subscription windows). Shape is the
+  // real get_usage body of a team account with a Fable cap; values are synthetic. Unit tier.
+  it('shares per-model weekly windows such as Fable, like Desktop-hosted shares', () => {
+    const resets = '2030-01-01T00:00:00Z';
+    const quota = claudeQuota({
+      limits: [
+        { kind: 'session', percent: 10, resets_at: null, scope: null },
+        { kind: 'weekly_all', percent: 22, resets_at: resets, scope: null },
+        { kind: 'weekly_scoped', percent: 40, resets_at: resets, scope: { model: { id: null, display_name: 'Fable' }, surface: null } },
+      ],
+      model_scoped: [{ display_name: 'Fable', utilization: 40, resets_at: resets }],
+    }, 1000);
+    expect(quota.windows).toEqual([
+      { kind: 'session', label: null, remainingPercent: 90, resetsAt: null, windowMinutes: 300 },
+      { kind: 'week', label: null, remainingPercent: 78, resetsAt: Date.parse(resets), windowMinutes: 10080 },
+      { kind: 'scoped', label: 'Fable', remainingPercent: 60, resetsAt: Date.parse(resets), windowMinutes: 10080 },
+    ]);
+  });
 });
 
 // The CLI ledger contains executor IDs and SDK counters. Only the existing UI DTO may escape.

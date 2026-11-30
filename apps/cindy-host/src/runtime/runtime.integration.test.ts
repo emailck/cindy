@@ -689,6 +689,16 @@ describe('Node provider host', () => {
     expect(mapped.map(model => model.id)).toEqual(['claude-opus-4-7', 'claude-fable-5', 'claude-3-7-sonnet']);
   });
 
+  // Guests of a CLI-hosted share saw "claude-fable-5-2" while Desktop names a version missing from
+  // the bundled catalog from its id ("Fable 5.2"). Catalog names still win; ids that do not follow
+  // claude-<family>-<major>[-<minor>] keep the id. Unit-level call of the production mapper.
+  it('names discovered versions missing from the catalog like Desktop instead of showing the raw id', () => {
+    const mapped = mapClaudeModels([{ value: 'claude-fable-5-2' }, { value: 'claude-fable-5-1' }, { value: 'claude-nova-7' }]);
+    expect(mapped.map(model => [model.id, model.name])).toEqual([
+      ['claude-fable-5-2', 'Fable 5.2'], ['claude-fable-5-1', 'Fable 5.1'], ['claude-nova-7', 'Nova 7'],
+    ]);
+  });
+
   it.each(['claude-code', 'codex'] as const)('routes %s sessions through desktop tunnel with permission preservation and cleanup', async kind => {
     let finishStream!: () => void;
     const streamEnded = new Promise<void>(resolve => { finishStream = resolve; });

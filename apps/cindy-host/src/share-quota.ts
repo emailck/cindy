@@ -4,6 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { lstat, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import path from 'node:path';
 import type { AccountRateLimitsResponse } from '@cindy/maker-core';
+import { parseClaudeOAuthUsageResponse } from '@cindy/maker-shared/subscription-usage';
 
 // Existing Desktop wire contract; only presentation fields cross this channel.
 export const SHARE_INSIGHTS_CHANNEL = 'provider-share:insights:v1';
@@ -121,27 +122,27 @@ export async function createShareQuota(options: {
   return { manage, insights };
 }
 
+/**
+ * Guest view of a native Claude `get_usage` body. Uses the same parser as the same-account channel
+ * and the same window set as Desktop-hosted shares (5h, week, and per-model weekly caps such as
+ * Fable), so a CLI-hosted share does not hide windows a Desktop-hosted one shows. Parser resets are
+ * epoch seconds; this channel carries milliseconds and never sends an already-expired window.
+ */
 export function claudeQuota(raw: unknown, now = Date.now()): QuotaAccount {
   if (!raw || typeof raw !== 'object') return emptyQuota('unavailable');
-  const data = raw as Record<string, unknown>;
+  const snapshot = parseClaudeOAuthUsageResponse(raw, now);
   const windows: QuotaAccount['windows'] = [];
-  const add = (kind: 'session' | 'week', value: unknown, field: string) => {
-    if (!value || typeof value !== 'object') return;
-    const record = value as Record<string, unknown>;
-    const used = record[field];
-    if (typeof used !== 'number' || !Number.isFinite(used)) return;
-    const reset = typeof record.resets_at === 'string' ? Date.parse(record.resets_at)
-      : typeof record.resets_at === 'number' ? record.resets_at * 1000 : null;
-    if (reset !== null && (!Number.isFinite(new Date(reset).getTime()) || reset <= now)) return;
-    windows.push({ kind, label: null, remainingPercent: Math.max(0, Math.min(100, 100 - used)),
-      resetsAt: reset, windowMinutes: kind === 'session' ? 300 : 10080 });
+  const add = (kind: QuotaAccount['windows'][number]['kind'], windowMinutes: number,
+    window: { utilization: number; resetsAt?: number | null } | null, label: string | null = null) => {
+    if (!window) return;
+    const reset = window.resetsAt == null ? null : window.resetsAt * 1000;
+    if (reset !== null && reset <= now) return;
+    windows.push({ kind, label, remainingPercent: Math.max(0, Math.min(100, 100 - window.utilization)),
+      resetsAt: reset, windowMinutes });
   };
-  for (const limit of Array.isArray(data.limits) ? data.limits : []) {
-    if (limit?.kind === 'session') add('session', limit, 'percent');
-    if (limit?.kind === 'weekly_all') add('week', limit, 'percent');
-  }
-  if (!windows.some(w => w.kind === 'session')) add('session', data.five_hour, 'utilization');
-  if (!windows.some(w => w.kind === 'week')) add('week', data.seven_day, 'utilization');
+  add('session', 300, snapshot?.fiveHour ?? null);
+  add('week', 10080, snapshot?.sevenDay ?? null);
+  for (const scoped of snapshot?.scoped ?? []) add('scoped', 10080, scoped, scoped.modelDisplayName);
   return { state: windows.length ? 'ready' : 'unavailable', windows: windows.slice(0, 32), updatedAt: now, balance: null };
 }
 

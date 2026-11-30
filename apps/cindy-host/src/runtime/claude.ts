@@ -114,6 +114,18 @@ export async function createClaudeProvider(dataDir: string, logger: Logger, env:
   };
 }
 
+/**
+ * "claude-fable-5-2" → "Fable 5.2" for versions newer than the bundled catalog, the same rule as
+ * Desktop's Anthropic discovery (labelFromClaudeModelId). Ids not shaped claude-<family>-<major>[-<minor>]
+ * return null and keep the raw id.
+ */
+function claudeModelLabel(id: string): string | null {
+  const match = /^claude-([a-z]+)-(\d+)(?:-(\d{1,2}))?$/.exec(id);
+  if (!match) return null;
+  const family = match[1]!;
+  return `${family[0]!.toUpperCase()}${family.slice(1)} ${match[3] !== undefined ? `${match[2]}.${match[3]}` : match[2]}`;
+}
+
 /** SDK membership is authoritative; registry supplies metadata only, never extra members. */
 export function mapClaudeModels(raw: unknown[]): CatalogModel[] {
   const result = new Map<string, CatalogModel>();
@@ -129,7 +141,7 @@ export function mapClaudeModels(raw: unknown[]): CatalogModel[] {
     const efforts: Effort[] = entry.supportsEffort === false ? [] : Array.isArray(entry.supportedEffortLevels)
       ? entry.supportedEffortLevels.filter((effort): effort is Effort => typeof effort === 'string' && allowedEfforts.has(effort))
       : metadata.efforts ?? [];
-    result.set(id, { ...metadata, id, name: metadata.name ?? id, contextWindow: metadata.contextWindow ?? 0, efforts,
+    result.set(id, { ...metadata, id, name: metadata.name ?? claudeModelLabel(id) ?? id, contextWindow: metadata.contextWindow ?? 0, efforts,
       defaultEffort: efforts.includes('high') ? 'high' : efforts.at(-1) ?? null,
       ...(typeof entry.supportsFastMode === 'boolean' ? { supportsFastMode: entry.supportsFastMode } : {}),
       status: 'active',
