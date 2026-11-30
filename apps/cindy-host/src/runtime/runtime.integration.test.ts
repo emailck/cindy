@@ -311,7 +311,8 @@ describe('Node provider host', () => {
       try {
         expect([...provider.modelIds]).toEqual(['claude-opus-4-7', 'claude-sonnet-4-6', 'claude-opus-4-8']);
         expect(provider.view(true).models['claude-code'].at(-1)).toMatchObject({ id: 'claude-opus-4-8', name: 'Opus 4.8' });
-        expect(provider.agent.capabilities.availableModels.map(model => model.id)).toContain('claude-opus-4-8');
+        // A 1M window would be requested as claude-opus-4-8[1m], which subscriptions bill as usage credits.
+        expect(provider.agent.capabilities.availableModels.find(model => model.id === 'claude-opus-4-8')?.contextWindow).toBe(200_000);
       } finally { await provider.dispose(); }
       expect(requests.map(req => req.url)).toEqual(['http://claude-api.invalid/v1/models?limit=100',
         'http://claude-api.invalid/v1/models?limit=100&after_id=claude-opus-4-7']);

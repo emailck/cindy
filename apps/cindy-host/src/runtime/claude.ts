@@ -125,8 +125,14 @@ export async function createClaudeProvider(dataDir: string, logger: Logger, env:
  */
 export function withExtraClaudeModels(models: CatalogModel[], extraIds: readonly string[]): CatalogModel[] {
   const known = new Set(models.map(model => model.id));
-  return [...models, ...mapClaudeModels(extraIds.filter(id => !known.has(id)).map(value => ({ value })))];
+  // The window decides the wire id: 1M becomes `<id>[1m]`, which subscriptions bill separately for older
+  // models ("Usage credits required for 1M context"). Claude Code did not offer these ids, so request the
+  // standard window that every plan includes; discovered models keep their own window.
+  return [...models, ...mapClaudeModels(extraIds.filter(id => !known.has(id)).map(value => ({ value })))
+    .map(model => ({ ...model, contextWindow: Math.min(model.contextWindow || CLAUDE_STANDARD_CONTEXT, CLAUDE_STANDARD_CONTEXT) }))];
 }
+
+const CLAUDE_STANDARD_CONTEXT = 200_000;
 
 const VERSIONED_NAME = /^(?:Claude\s+)?([A-Za-z]+)\s+(\d+)(?:\.(\d+))?(?![\w.])/;
 
