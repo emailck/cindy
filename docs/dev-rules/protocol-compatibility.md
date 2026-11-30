@@ -2185,6 +2185,19 @@ Codex/Pi 在受邀者原有隔离目录分叉；新原生会话登记到既有�
 回归：`remoteAgent.test.ts`、Desktop `fork.test.ts`、`guestHost.test.ts`、
 `groupRelay.test.ts` 与数据库 `client/__tests__/tx.test.ts`；三引擎沿用原生分叉入口。
 
+上传与拉取的两处调整（上游 2026-11-19，本分支 2026-11-22 移植到 `packages/remote-agent-host`）只在
+控制端生效，旧被控端照常工作，不新增 op、能力位或中转字段：`upload` 块同时在途（每台被控端最多 4 块，
+被控端本来就按 `(uploadId, index)` 存块、重复的块忽略、引用时才检查是否收齐），链路类错误按同一块号重发
+最多 2 次；普通载荷超过 64KiB 先 gzip 并以 64KiB 为一块。`poll` 可选 `maxBytes`，被控端在 64KiB–1.5MB
+之间取（超出范围按范围取，不拒绝整个 poll），控制端超时就减半、按实测回程速度定下一次；旧被控端忽略该字段，
+照旧按 1.5MB 回。回归见 Desktop `runClientReply.test.ts`「pipelined upload」、`poll.test.ts`
+「asks for smaller polls」、`hostLifecycle.test.ts`「poll size」与 `remoteAgent.test.ts`。
+
+被控端解码每轮权限来源时不再静默丢弃（上游 #9263 的拒绝部分，2026-11-22 移植）：`turnPolicy` 或
+`cindy.mainOwned` 带了本机解不出的 origin 时回 `REMOTE_AGENT_INVALID`，不再去掉强制确认策略后照常执行。
+CLI 提供端不执行 iMessage 来源的回合，也不声明 `imessageSendContext`；新版控制端发送前会检查该声明并提示
+更新对方，旧版控制端不会产生这种来源。回归见 `plumbing.test.ts`「rejects the undecodable IM origin」。
+
 Codex 原生图片恢复（#6412）在既有 `maker:remote-agent:v1` 上追加可选
 `caps.imageRecovery: true` 与 `op: images`，不改变已有事件行格式与协议版本：
 

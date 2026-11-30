@@ -1228,9 +1228,12 @@ describe('remote agent round trip', () => {
       expect(host.limitUsage().total).toBe(1);
       cancelPendingRemoteStart(sessionId);
       await expect(starting).rejects.toThrow('[REMOTE_AGENT_EXPIRED]');
-      await vi.waitFor(() => expect(host.limitUsage().total).toBe(0), { interval: 1, timeout: 1000 });
+      // Cancellation ends the controller's wait, but the native startup still
+      // owns its slot until the late handle has actually been closed.
+      expect(host.limitUsage().total).toBe(1);
       finishStart();
       await vi.waitFor(() => expect(closed).toHaveBeenCalledTimes(1));
+      await vi.waitFor(() => expect(host.limitUsage().total).toBe(0), { interval: 1, timeout: 1000 });
       expect(hostSends).toEqual([]);
     } finally {
       finishStart();
@@ -1776,14 +1779,19 @@ describe('shared startup lease budget upload cancellation', () => {
   beforeEach(() => { payloadCompression.enabled = true; payloadCompression.paused = false; payloadCompression.calls = 0; payloadCompression.finish = undefined; });
   afterEach(() => { payloadCompression.enabled = false; payloadCompression.finish = undefined; });
 
-  it('allows the in-flight first chunk to return but sends no later upload or open after cancellation', async () => {
+  // Chunks overlap on the wire (pipelined upload): the opening window may already be in flight.
+  it('allows the in-flight chunks to return but sends no later upload or open after cancellation', async () => {
     const f = fixture(); f.hold();
     const starting = f.client.open('codex', f.payload); void starting.catch(() => undefined);
-    await flush(); expect(f.requests.map(request => request.op)).toEqual(['upload']);
+    await flush();
+    const inFlight = f.requests.length;
+    expect(inFlight).toBeGreaterThanOrEqual(1);
+    expect(inFlight).toBeLessThanOrEqual(2);
+    expect(f.requests.every(request => request.op === 'upload')).toBe(true);
     f.client.abandon('start-cancelled'); f.reply();
     await expect(starting).rejects.toThrow('REMOTE_AGENT_EXPIRED');
-    expect(f.requests.map(request => request.op)).toEqual(['upload']);
-    expect(f.requests[0]?.index).toBe(0);
+    expect(f.requests.map(request => request.op)).toEqual(Array(inFlight).fill('upload'));
+    expect(f.requests.map(request => request.index)).toEqual(Array.from({ length: inFlight }, (_, index) => index));
   });
 
   it('sends no first chunk if cancellation happens while gzip is pending', async () => {
@@ -1811,7 +1819,10 @@ describe('shared startup lease budget upload cancellation', () => {
       else f.reply();
       await rejected;
       expect(f.requests.filter(request => request.method === 'send' || request.method === 'steer')).toEqual([]);
-      expect(f.requests.filter(request => request.op === 'upload')).toHaveLength(phase === 'upload' ? 1 : 0);
+      // Pipelined upload: only the opening window (at most two chunks) can already be in flight.
+      const uploads = f.requests.filter(request => request.op === 'upload').length;
+      if (phase === 'upload') expect([1, 2]).toContain(uploads);
+      else expect(uploads).toBe(0);
       expect(f.client.hasPendingWork).toBe(false);
       await expect(f.client.call('send', ['next'])).resolves.toBeUndefined();
       await expect(sibling.client.call('send', ['independent peer'])).resolves.toBeUndefined();
@@ -1821,13 +1832,15 @@ describe('shared startup lease budget upload cancellation', () => {
     }
   });
 
-  it('completes both chunks when not cancelled and rejects an already-closed payload before compression', async () => {
+  it('completes the upload when not cancelled and rejects an already-closed payload before compression', async () => {
     const f = fixture();
-    await expect(f.client.payload(f.payload)).resolves.toMatchObject({ chunks: 2, bytes: 512 * 1024 + 1 });
-    expect(f.requests.map(request => request.index)).toEqual([0, 1]);
+    const payload = await f.client.payload(f.payload);
+    expect(payload).toMatchObject({ bytes: 512 * 1024 + 1 });
+    if ('json' in payload) throw new Error('Expected an uploaded payload');
+    expect(f.requests.map(request => request.index)).toEqual(Array.from({ length: payload.chunks }, (_, index) => index));
     f.client.abandon('closed');
     await expect(f.client.payload(f.payload)).rejects.toThrow('REMOTE_AGENT_EXPIRED');
     expect(payloadCompression.calls).toBe(1);
-    expect(f.requests).toHaveLength(2);
+    expect(f.requests).toHaveLength(payload.chunks);
   });
 });

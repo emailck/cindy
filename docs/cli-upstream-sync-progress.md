@@ -92,3 +92,47 @@ Desktop 应用；后续没有执行 Desktop 或整仓检查，也没有操作任
 
 部署标识与回滚容器名称只保存在仓库外本次部署记录，临时构建二进制副本已清理。
 代码仍未提交；Desktop类型检查仍未完成。
+
+## 第二轮移植（2026-11-22）
+
+上游参照从 `8d65e21e52` 推进到 `3b41f81e8c`。不合并主干，只手工移植与 CLI 分享直接相关的修复和优化；
+未提交、未部署、未构建 dist，未操作任何运行实例。
+
+互通核对（读上游源码，未做真实双端联调）：新版 Desktop 作受邀者时只硬性要求 `caps.virtualWorkspace`
+（外部应用另要 `localApplication`），CLI 提供端都已声明；`allocate` / `direct-locate` 返回 null 时仍走
+在分享者电脑上运行的原路径；备用电脑、换机交接、共享生图、插件引擎都按 caps 协商，CLI 不声明就不会被调用。
+受邀者打开「仅使用 Agent-Net」时旧版分享不可用，这一点本轮不处理。
+
+| 上游提交 | 落点 | 内容 |
+| --- | --- | --- |
+| `09a3922134`（拒绝部分） | `remote-agent-host/src/wire.ts` | 解不出的权限来源回 `REMOTE_AGENT_INVALID`，不再丢掉确认策略后执行；iMessage 来源不支持 |
+| `3511bb6eff` | `device-link/src/remoteAgent.ts`、`host/runHost.ts`、`controller/{poller,runClient}.ts` | `poll.maxBytes`；上传块同时在途、链路错误按块号重发 |
+| `0831306107` | `host/runHost.ts` | 启动占用的名额保留到迟到的资源清理完成，迟到的隧道被关闭 |
+| `165e0a24d0`、`f8f850aded` | `controller/runClient.ts` | 内联与分块按 64KiB 收口；取消后不再重试上传块 |
+| `6802d0dedf`、`d863dc580b` | `controller/runClient.ts`、`apps/cindy-cli/src/link.ts` | 排在 Device Link 准入队列里的发送被 Stop 取消后不再发出（映射到本分支已有的 `preSend`） |
+| `6f91b4403c`（投递部分） | `controller/deliveryPressure.ts`（新增）、`runClient.ts` | 对端 BACKPRESSURE 时同一对端只放一个探测，不再整批重发 |
+| `3d790d3635`、`4e02b41f4f`（拉取部分） | `controller/poller.ts` | 本机熔断期间继续重拉；断线窗口结束时保留真实失败原因 |
+| `50ddccd35b`、`3ed06e51ac` | `executor/workspace.ts` | POSIX 上拒绝未映射的 Windows 绝对路径，保留 POSIX 双斜杠路径 |
+| `1423d9fd09`、`8f151bfc56`（shell 部分） | Desktop `remote-agent/executor/shell.ts` | cmd 包装脚本用显式相对路径；准备阶段被取消时不再启动子进程 |
+| 分享目录脱敏 | `device-link/src/providerShareCatalog.ts` | 多剥离账号池别名与目标、账号 key、自定义图标、组织 logo |
+
+核对后不移植：`92b89410ef`（本分支没有按执行端记忆供应商停用 MCP 的判据，问题不存在）、`ea8cc796e5`
+（CLI 的 Codex 启动配置自己实现，不注入本机 MCP）、`4e02b41f4f` 的展示别名（需要界面文案配套）、
+启动资料大小诊断、`aeb4e36341` 附件保全（依赖 Desktop maker-host）、备用电脑与供应商组相关的全部改动、
+Agent-Net、共享生图、插件引擎、订阅账号池。Claude 遥测默认值与 SDK 0.3.292 保持上一轮的决定不变。
+
+验证（单 worker 串行，Windows 本机）：
+
+- 类型检查：`packages/remote-agent-host`、`packages/device-link`、`apps/cindy-host`、`apps/cindy-cli`、
+  `apps/desktop` 全部通过；Desktop 完整类型检查上一轮未完成，本轮完成。
+- Desktop `src/main/remote-agent` 全部非 e2e 用例：32 文件、996 通过、16 跳过，196.9s；
+  `fork` / `sessionAgentSwitchHandler` / `fastPolicyRuntime` 298 通过。
+- `packages/device-link` `remoteAgent.test.ts`、`providerShare.test.ts`：50 通过。
+- 先红后绿：`hostLifecycle.test.ts` 的「closes a tunnel created after its run was already closed」与
+  「poll size」在还原 `runHost.ts` 后失败，移植后通过。
+- `apps/cindy-cli`：101 通过、3 失败；`apps/cindy-host`：99 通过、4 失败。这 7 项在移植前的 HEAD 上同样失败：
+  `App.test.tsx` 3 项（终端焦点上报与渲染）、`share-quota.test.ts` 2 项、`runtime.integration.test.ts` 2 项
+  （其中本地分享管理明确要求 POSIX）。未在 Linux 上复跑。
+- `pnpm check:dev-docs` 10 通过。`pnpm check:test-hygiene` 报 29 项基线上调，移植前后完全相同，
+  来自 `origin/main` 基线已更新到最新主干，本轮没有新增。
+- 未跑 e2e、未用真实账号、未与新版 Desktop 真实联调。

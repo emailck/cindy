@@ -717,6 +717,18 @@ describe('wire payloads', () => {
     expect(decoded.turnPermissionPolicy?.forceConfirmToolCall('Read', {})).toBe(true);
   });
 
+  // Upstream #9263 (fail-closed half) unit: an origin this host cannot decode used to be dropped
+  // together with its forced-confirmation policy, and the turn ran unguarded. Existing roundtrips
+  // only used known origins. This host does not enforce iMessage, so it is rejected like any
+  // unknown channel; current controllers check `imessageSendContext` before sending it.
+  it.each(['future-channel', 'imessage'])('rejects the undecodable IM origin %s instead of dropping its policy', async (channel) => {
+    const callbacks = { onTranscriptUserEntry: async () => {}, onInteractionStateChange() {}, writeAttachment: async () => '' };
+    for (const value of [
+      { turnPolicy: { origin: { kind: 'im', channel } } },
+      { cindy: { mainOwned: { origin: { kind: 'im', channel } } } },
+    ]) await expect(decodeSendOptions(value, callbacks)).rejects.toThrow('REMOTE_AGENT_INVALID');
+  });
+
   it('carries Auto-review references in Main context and re-projects them on decode', async () => {
     const callbacks = { onTranscriptUserEntry: async () => {}, onInteractionStateChange: () => {}, writeAttachment: async () => '' };
     const autoReviewReferences = { attachments: { images: 1, files: 0 }, quotedMessages: [{ author: '群友', text: '[图片]', attachmentCount: 1 }] };

@@ -189,6 +189,13 @@ describe('provider share identity scrubbing', () => {
     // 供应商组摘要列着组内电脑，只给同账号电脑。
     expect(scrubSharedProvider({ id: 'anthropic', name: 'Anthropic', group: { members: [{ label: 'Mini' }] } }))
       .toEqual({ id: 'anthropic', name: 'Anthropic' });
+    // 新版分享者的目录还带账号池与组织标识（上游 2026-11 起）：受邀者一侧同样不保留。
+    expect(scrubSharedProvider({
+      id: 'openai', name: 'OpenAI', subscriptionPoolAlias: true, subscriptionPoolTarget: 'openai-2',
+      subscriptionAccountKeys: ['private-owner-identity-key'], customIcon: '<svg/>',
+    })).toEqual({ id: 'openai', name: 'OpenAI' });
+    expect(scrubSharedProvider({ id: 'byok-test', source: 'organization', name: 'Team provider', logoKind: 'openai-spectrum' }))
+      .toEqual({ id: 'byok-test', source: 'organization', name: 'Team provider' });
   });
 
   it('keeps only a sane group size for guests', async () => {

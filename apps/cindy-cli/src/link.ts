@@ -38,7 +38,7 @@ export interface CliLinkOptions {
   onAccountLost?(): void;
 }
 
-export type RemoteInvoke = (deviceId: string, channel: string, args: unknown[]) => Promise<InvokeResultPayload>;
+export type RemoteInvoke = (deviceId: string, channel: string, args: unknown[], options?: { preSend?: () => void }) => Promise<InvokeResultPayload>;
 
 /** Controller capabilities (append-only, same names as Desktop CONTROLLER_CAPABILITIES where implemented). */
 export const CLI_LINK_CAPABILITIES = [PROVIDER_SHARE_RELAY_CAPABILITY, DEVICE_LINK_CAPABILITY_BACKGROUND_LINK_V1] as const;
@@ -121,7 +121,7 @@ export function createCliLink(options: CliLinkOptions): CliLink {
     return request;
   }
 
-  async function invoke(agentDeviceId: string, channel: string, args: unknown[]): Promise<InvokeResultPayload> {
+  async function invoke(agentDeviceId: string, channel: string, args: unknown[], invokeOptions?: { preSend?: () => void }): Promise<InvokeResultPayload> {
     assertCurrent();
     const peer = options.resolveTarget ? await options.resolveTarget(agentDeviceId) : agentDeviceId;
     const epoch = closeEpochs.get(peer) ?? 0;
@@ -132,7 +132,8 @@ export function createCliLink(options: CliLinkOptions): CliLink {
     const once = async (): Promise<InvokeResultPayload> => {
       if (client.getStatus() !== 'online') await client.waitUntilOnline(CONNECT_READY_TIMEOUT_MS);
       await ensureInvokeLinkReady(() => !client.isLinkReady(peer) || client.needsLinkRecovery(peer), () => openLink(peer), assertOpenable);
-      return client.invoke(peer, { channel, args }, resolveRemoteInvokeTimeoutMs(channel, args, 'desktop'), { preSend: assertOpenable });
+      return client.invoke(peer, { channel, args }, resolveRemoteInvokeTimeoutMs(channel, args, 'desktop'),
+        { preSend: () => { assertOpenable(); invokeOptions?.preSend?.(); } });
     };
     return invokeWithClosedLinkRecovery(once, () => { assertOpenable(); return openLink(peer); }, assertOpenable);
   }
