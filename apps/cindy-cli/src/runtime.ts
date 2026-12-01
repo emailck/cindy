@@ -68,7 +68,9 @@ export async function startClientRuntime(context: CommandContext, signal: AbortS
     const saved = await readSavedLogin(context.dataDir);
     const account = (saved.account && typeof saved.account === 'object' ? saved.account : null) as AccountSummary | null;
     const tools = prepareLocalTools();
-    const factory = createRemoteTaskFactory(link.invoke, { rgPath: tools.rgPath, isShareTrusted: shareId => shares.isTrusted(shareId) });
+    const factory = createRemoteTaskFactory(link.invoke, {
+      rgPath: tools.rgPath, isShareTrusted: shareId => shares.isTrusted(shareId), isPeerDelivering: link.isPeerDelivering,
+    });
     return {
       auth, link: activeLink, shares, factory, account, accountLost, searchAvailable: tools.ripgrep, shellAvailable: tools.gitBash, rgPath: tools.rgPath,
       tasks: createTaskStore(context.dataDir, scope),

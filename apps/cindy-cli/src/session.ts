@@ -97,13 +97,16 @@ export interface RemoteTaskFactory {
 }
 
 /** One poller and connection pool per Agent computer, shared by every task on it (Desktop parity). */
-export function createRemoteTaskFactory(invoke: RemoteInvoke, options: { rgPath?: string; /** Per-operation lookup by share id, never same-account device id. */ isShareTrusted?(shareId: string): boolean; log?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void } } = {}): RemoteTaskFactory {
+export function createRemoteTaskFactory(invoke: RemoteInvoke, options: { rgPath?: string; isPeerDelivering?(target: string): boolean; /** Per-operation lookup by share id, never same-account device id. */ isShareTrusted?(shareId: string): boolean; log?: { info(message: string, meta?: Record<string, unknown>): void; warn(message: string, meta?: Record<string, unknown>): void } } = {}): RemoteTaskFactory {
   const log = options.log ?? { info() {}, warn() {} };
   const pollers = new Map<string, RemoteAgentPoller>();
   const pools = new Map<string, RemoteConnectionPool>();
   const pollerFor = (target: string) => {
     let poller = pollers.get(target);
-    if (!poller) { poller = new RemoteAgentPoller(remoteAgentInvoker(target, invoke), log); pollers.set(target, poller); }
+    if (!poller) {
+      poller = new RemoteAgentPoller(remoteAgentInvoker(target, invoke), log, Date.now, () => options.isPeerDelivering?.(target) === true);
+      pollers.set(target, poller);
+    }
     return poller;
   };
   const poolFor = (target: string) => {

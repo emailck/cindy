@@ -2017,7 +2017,9 @@ describe('DeviceLinkClient', () => {
     } finally { h.client.stop(); }
   });
 
-  it('separates fragment assembly from ordered delivery wait without logging payloads', async () => {
+  // Unit, upstream fca5ea2306: count an accepted fragment before the
+  // reply can be delivered in order, without counting duplicates or another peer.
+  it('separates fragment assembly from ordered delivery wait and tracks peer progress', async () => {
     const debug = vi.fn();
     const h = makeHarness({ timing: { pingIntervalMs: 60_000 },
       logger: { debug, info: vi.fn(), warn: vi.fn(), error: vi.fn() } });
@@ -2033,8 +2035,13 @@ describe('DeviceLinkClient', () => {
       }, 'timing-stream', 2);
       expect(tail.length).toBeGreaterThan(1);
       h.current().push(tail[0]);
+      expect(h.client.peerBusinessReceivedAgoMs('dev-b')).toBe(0);
+      expect(h.client.peerBusinessReceivedAgoMs('other-peer')).toBeNull();
       now += 300;
+      h.current().push(tail[0]);
+      expect(h.client.peerBusinessReceivedAgoMs('dev-b')).toBe(300);
       tail.slice(1).forEach(frame => h.current().push(frame));
+      expect(h.client.peerBusinessReceivedAgoMs('dev-b')).toBe(0);
       await tick();
       expect(received).not.toHaveBeenCalled();
       now += 400;

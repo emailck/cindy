@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { REMOTE_AGENT_MAX_POLL_RUNS, REMOTE_AGENT_READ_MAX_BYTES, REMOTE_AGENT_READ_WAIT_MS, type RemoteAgentErrorInfo } from '@cindy/device-link';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { RemoteAgentPoller, type PolledRun } from '../controller/poller';
+import { REMOTE_AGENT_READ_GIVE_UP_MS, RemoteAgentPoller, type PolledRun } from '../controller/poller';
 import { remoteAgentInvoker } from '../controller/runClient';
 import { createDeviceUnresponsiveError } from '../../device-link/responsivenessTracker';
 import { EventLog } from '../eventLog';
@@ -433,6 +433,21 @@ describe('multiplexed poll', () => {
     expect(invoke).toHaveBeenCalledOnce();
     expect(sink.lost).toBeNull();
     expect(poller.size).toBe(0);
+  });
+
+  // Unit, upstream fca5ea2306: a slow reply only extends its peer's
+  // window, and even sustained traffic must not keep a failed poll forever.
+  it('extends only the poller receiving fresh business traffic and stops at the cap', async () => {
+    vi.useFakeTimers();
+    const slow = collector(randomUUID()), silent = collector(randomUUID());
+    const invoke = async () => { throw Object.assign(new Error('poll receipt timed out'), { code: 'INVOKE_TIMEOUT' }); };
+    new RemoteAgentPoller(invoke, undefined, Date.now, () => true).register(slow.run);
+    new RemoteAgentPoller(invoke, undefined, Date.now, () => false).register(silent.run);
+    await vi.advanceTimersByTimeAsync(REMOTE_AGENT_READ_GIVE_UP_MS + 6_000);
+    expect(slow.lost).toBeNull();
+    expect(silent.lost?.reason).toBe('unreachable');
+    await vi.advanceTimersByTimeAsync(3 * REMOTE_AGENT_READ_GIVE_UP_MS);
+    expect(slow.lost?.reason).toBe('unreachable');
   });
 
   // Unit regression: a share restart briefly rejects authorization after a link outage.

@@ -24,6 +24,7 @@ export type RemoteAgentInvoke = (args: unknown[], options?: { beforeDispatch?: (
 
 /** 对方不可达时持续重拉的最长时间。 */
 export const REMOTE_AGENT_READ_GIVE_UP_MS = 2 * 60_000;
+const REMOTE_AGENT_CONGESTED_GIVE_UP_MS = 5 * 60_000;
 const RETRY_BASE_MS = 500;
 const RETRY_MAX_MS = 5_000;
 /** 同时在途的 poll 上限：一个长等待 + 一个覆盖新任务的。 */
@@ -116,6 +117,7 @@ export class RemoteAgentPoller {
   /** 有任务还没被任何在途 poll 覆盖。 */
   private needFresh = false;
   private unreachableSince: number | null = null;
+  private lastPeerProgressAt: number | null = null;
   private attempt = 0;
   private readonly recoveringAuthorization = new WeakSet<PolledRun>();
   private retryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -130,6 +132,7 @@ export class RemoteAgentPoller {
     readonly invoke: RemoteAgentInvoke,
     private readonly log?: { warn(message: string, meta?: Record<string, unknown>): void },
     private readonly now: () => number = Date.now,
+    private readonly isPeerDelivering?: () => boolean,
   ) {}
 
   /** 开始拉取一个任务(游标从 0 开始)。 */
@@ -146,6 +149,7 @@ export class RemoteAgentPoller {
       if (this.retryTimer) clearTimeout(this.retryTimer);
       this.retryTimer = null;
       this.unreachableSince = null;
+      this.lastPeerProgressAt = null;
       this.attempt = 0;
     }
   }
@@ -226,6 +230,7 @@ export class RemoteAgentPoller {
         this.retryTimer = null;
       }
       this.unreachableSince = null;
+      this.lastPeerProgressAt = null;
       this.attempt = 0;
       const delivered = this.apply(wanted, result);
       if (!delivered && this.now() - startedAt < EMPTY_FAST_MS) this.emptyFastStreak += 1;
@@ -335,9 +340,13 @@ export class RemoteAgentPoller {
       this.ensureAfterReturn();
       return;
     }
-    this.unreachableSince ??= this.now();
-    if (this.now() - this.unreachableSince > REMOTE_AGENT_READ_GIVE_UP_MS) {
+    const now = this.now();
+    this.unreachableSince ??= now;
+    if (!temporaryShare && this.isPeerDelivering?.()) this.lastPeerProgressAt = now;
+    const quietSince = temporaryShare ? this.unreachableSince : this.lastPeerProgressAt ?? this.unreachableSince;
+    if (now - quietSince > REMOTE_AGENT_READ_GIVE_UP_MS || now - this.unreachableSince > REMOTE_AGENT_CONGESTED_GIVE_UP_MS) {
       this.unreachableSince = null;
+      this.lastPeerProgressAt = null;
       this.attempt = 0;
       // The outage deadline does not prove the peer is offline. Keep the final
       // timeout/backpressure/breaker cause for both live and persisted errors.

@@ -683,6 +683,7 @@ interface RecoveryTrace {
 }
 
 interface PeerTransportState {
+  lastBusinessReceivedAt?: number;
   streamId: string;
   remoteStreamId: string | null;
   remoteBaseSeq: number;
@@ -1302,6 +1303,12 @@ export class DeviceLinkClient {
   }
 
   /** 目标设备是否已完成 link-open / link-accept，可安全进入 streaming tier。 */
+  /** Fresh accepted reliable fragments are evidence before reassembly finishes. */
+  peerBusinessReceivedAgoMs(peerId: string): number | null {
+    const at = this.peerTransport.get(peerId)?.lastBusinessReceivedAt;
+    return at === undefined ? null : Math.max(0, this.monotonicNow() - at);
+  }
+
   isLinkReady(dst: string): boolean {
     const peer = this.peerTransport.get(dst);
     return !!peer && this.isPeerSendReady(peer) && peer.receiveReady;
@@ -3352,6 +3359,9 @@ export class DeviceLinkClient {
         assembly.chunks.set(segment.index, parsed.data);
         assembly.bytes += bytes;
         stream.bufferedBytes += bytes;
+        if (env.kind === 'invoke-result' || env.kind === 'push' || env.kind === 'invoke') {
+          peer.lastBusinessReceivedAt = this.monotonicNow();
+        }
       }
       stream.assemblies.set(meta.seq, assembly);
       if (assembly.chunks.size === assembly.total) {

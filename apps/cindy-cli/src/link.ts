@@ -43,6 +43,7 @@ export type RemoteInvoke = (deviceId: string, channel: string, args: unknown[], 
 /** Controller capabilities (append-only, same names as Desktop CONTROLLER_CAPABILITIES where implemented). */
 export const CLI_LINK_CAPABILITIES = [PROVIDER_SHARE_RELAY_CAPABILITY, DEVICE_LINK_CAPABILITY_BACKGROUND_LINK_V1] as const;
 const CONNECT_READY_TIMEOUT_MS = 15_000;
+const PEER_BUSINESS_ACTIVE_WINDOW_MS = 5_000;
 
 export interface CliLink {
   readonly client: DeviceLinkClient;
@@ -53,6 +54,7 @@ export interface CliLink {
   listDevices(signal?: AbortSignal): Promise<DeviceView[]>;
   /** Invoke on a task's Agent device id (share targets resolved first). */
   invoke: RemoteInvoke;
+  isPeerDelivering(agentDeviceId: string): boolean;
   /** Explicit close: later in-flight retries must not reopen this peer. */
   close(agentDeviceId: string): Promise<void>;
   /** Authenticated JSON request to the official device-link REST API. */
@@ -103,6 +105,7 @@ export function createCliLink(options: CliLinkOptions): CliLink {
 
   const closeEpochs = new Map<string, number>();
   const openInFlight = new Map<string, Promise<unknown>>();
+  const resolvedPeers = new Map<string, string>();
   const assertCurrent = () => {
     if (!current()) throw new DeviceLinkError('NOT_CONNECTED', 'terminal client is not connected for this account');
   };
@@ -123,7 +126,10 @@ export function createCliLink(options: CliLinkOptions): CliLink {
 
   async function invoke(agentDeviceId: string, channel: string, args: unknown[], invokeOptions?: { preSend?: () => void }): Promise<InvokeResultPayload> {
     assertCurrent();
-    const peer = options.resolveTarget ? await options.resolveTarget(agentDeviceId) : agentDeviceId;
+    let peer: string;
+    try { peer = options.resolveTarget ? await options.resolveTarget(agentDeviceId) : agentDeviceId; }
+    catch (error) { resolvedPeers.delete(agentDeviceId); throw error; }
+    resolvedPeers.set(agentDeviceId, peer);
     const epoch = closeEpochs.get(peer) ?? 0;
     const assertOpenable = () => {
       assertCurrent();
@@ -176,6 +182,7 @@ export function createCliLink(options: CliLinkOptions): CliLink {
     },
     stop() {
       active = false;
+      resolvedPeers.clear();
       offIssue();
       client.stop();
     },
@@ -184,9 +191,15 @@ export function createCliLink(options: CliLinkOptions): CliLink {
       return Array.isArray(result.devices) ? result.devices : [];
     },
     invoke,
+    isPeerDelivering(agentDeviceId) {
+      const peer = resolvedPeers.get(agentDeviceId);
+      const age = current() && peer ? client.peerBusinessReceivedAgoMs(peer) : null;
+      return age !== null && age <= PEER_BUSINESS_ACTIVE_WINDOW_MS;
+    },
     async close(agentDeviceId) {
       const peer = options.resolveTarget ? await options.resolveTarget(agentDeviceId).catch(() => agentDeviceId) : agentDeviceId;
       closeEpochs.set(peer, (closeEpochs.get(peer) ?? 0) + 1);
+      resolvedPeers.delete(agentDeviceId);
       openInFlight.delete(peer);
       client.closeLink(peer, 'user');
     },
