@@ -853,7 +853,7 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
       if (prompt?.kind === 'picker' && filterQuery) { setFilter(null); return; }
       if (prompt) controller.cancelPrompt();
       else if (controller.stopLocal()) { /* stopped the local command */ }
-      else if (snapshot.phase === 'running') controller.interrupt();
+      else if (snapshot.phase !== 'idle') controller.interrupt();
       else { editedQueueId.current = undefined; setEditor({ value: '', cursor: 0 }); }
       return;
     }

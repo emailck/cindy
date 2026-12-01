@@ -435,6 +435,32 @@ describe('ChatController', () => {
     expect(session.handle.send).toHaveBeenCalledOnce();
   });
 
+  // Unit, upstream 0ad02bfec4/43dc054a69: a cancelled open can return after
+  // the replacement has already started. Its handle must never become current.
+  it('cancels a pending connection without closing its replacement', async () => {
+    const old = fakeHandle();
+    const next = fakeHandle();
+    let resolveLate!: (handle: AgentSessionHandle) => void;
+    const late = new Promise<AgentSessionHandle>(resolve => { resolveLate = resolve; });
+    let signal: AbortSignal | undefined;
+    const openTask = vi.fn<ChatDeps['openTask']>(async () => next.handle)
+      .mockImplementationOnce((_request, pending) => { signal = pending; return late; });
+    const { controller } = setup([model('vps', 'claude-a')], [], [], { openTask });
+    await controller.init();
+    const first = controller.submit('pending input');
+    expect(controller.getSnapshot().phase).toBe('connecting');
+    controller.interrupt();
+    expect(signal?.aborted).toBe(true);
+    expect(controller.getSnapshot()).toMatchObject({ phase: 'idle', queue: [{ delivery: 'failed' }] });
+    await controller.submit('/retry');
+    resolveLate(old.handle);
+    await first;
+    expect(old.handle.close).toHaveBeenCalledOnce();
+    expect(old.handle.send).not.toHaveBeenCalled();
+    expect(next.handle.close).not.toHaveBeenCalled();
+    expect(next.handle.send).toHaveBeenCalledOnce();
+  });
+
   it('answers multi-select questions, sends plan feedback, and cycles permission modes', async () => {
     const session = fakeHandle();
     const { controller } = setup([model('vps', 'claude-a')], [session]);

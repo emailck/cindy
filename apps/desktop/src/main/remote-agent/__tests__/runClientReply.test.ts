@@ -19,6 +19,36 @@ afterEach(() => vi.useRealTimers());
 // chunk-count ceiling. The link below models 16 KiB/s + 1s RTT without waiting;
 // gzip, request parsing and complete payload reconstruction remain real.
 describe('RemoteAgentRunClient slow payload delivery', () => {
+  // Unit, upstream 0ad02bfec4: close can reach the host before open.
+  // Await the second close for this run before settling the cancelled open.
+  it('waits for a late open compensation on the original run', async () => {
+    const opened = Promise.withResolvers<void>();
+    const openReply = Promise.withResolvers<void>();
+    const closing = Promise.withResolvers<void>();
+    const closeReply = Promise.withResolvers<void>();
+    const runId = randomUUID();
+    const invoke = vi.fn(async (args: unknown[]) => {
+      const request = parseRemoteAgentRequest(args[0]);
+      if (request.op === 'open') { opened.resolve(); await openReply.promise; }
+      if (request.op === 'close') { closing.resolve(); await closeReply.promise; }
+      return {};
+    });
+    const client = new RemoteAgentRunClient(runId, { invoke, unregister() {} } as unknown as RemoteAgentPoller, {
+      onEvent() {}, onState() {}, onWs() {}, onClosed() {}, onRequest: async () => ({ type: 'callback' }),
+    }, randomUUID);
+    let settled = false;
+    const outcome = client.open('claude-code', {}).catch(() => { settled = true; });
+    await opened.promise;
+    client.abandon('cancelled');
+    openReply.resolve();
+    await closing.promise;
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(settled).toBe(false);
+    expect(invoke.mock.lastCall?.[0][0]).toMatchObject({ op: 'close', runId });
+    closeReply.resolve();
+    await outcome;
+  });
+
   // Unit, upstream 402091b0c1: existing send tests ACK every call. Drop only
   // the invoke receipt and check the actual send result and dispatch count.
   it.each(['early', 'late', 'missing', 'unsent', 'cancelled'] as const)(

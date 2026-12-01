@@ -356,11 +356,11 @@ export async function startRemoteAgentSession(
   let rejectCancelled!: (error: unknown) => void;
   const cancelled = new Promise<never>((_, reject) => { rejectCancelled = reject; });
   let preparedHandle: AgentSessionHandle | undefined;
-  const closeCancelledHandle = () => {
-    void preparedHandle?.close({ reason: 'account-boundary' }).catch(() => undefined);
-  };
+  let closingPrepared: Promise<void> | undefined;
+  const closeCancelledHandle = () =>
+    preparedHandle ? (closingPrepared ??= preparedHandle.close({ reason: 'account-boundary' })) : undefined;
   const onCancelled = () => {
-    closeCancelledHandle();
+    void closeCancelledHandle()?.catch(() => undefined);
     rejectCancelled(abort.signal.reason ?? expired());
   };
   abort.signal.addEventListener('abort', onCancelled, { once: true });
@@ -371,9 +371,12 @@ export async function startRemoteAgentSession(
     // Reject promptly even when MCP preparation or a remote RPC ignores cancellation.
     // The preparation path still owns cleanup of any late result.
     const handle = await Promise.race([
-      prepareAndStartRemoteAgentSession(kind, opts, deps, abort.signal, timing).then(handle => {
+      prepareAndStartRemoteAgentSession(kind, opts, deps, abort.signal, timing).then(async handle => {
         preparedHandle = handle;
-        if (abort.signal.aborted) { closeCancelledHandle(); throw abort.signal.reason ?? expired(); }
+        if (abort.signal.aborted) {
+          await closeCancelledHandle();
+          throw abort.signal.reason ?? expired();
+        }
         return handle;
       }), cancelled,
     ]);

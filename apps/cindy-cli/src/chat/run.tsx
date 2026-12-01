@@ -51,7 +51,7 @@ export async function runChat(request: ChatRequest, context: CommandContext, sig
       searchAvailable: runtime.searchAvailable,
       shellAvailable: runtime.shellAvailable,
       catalog: () => runtime.catalog(),
-      openTask: task => runtime.factory.open(task),
+      openTask: (task, signal) => runtime.factory.open(task, signal),
       tasks: runtime.tasks,
       shareTrust: async (shareId, enabled) => {
         // Known mutations enter setTrusted immediately so revocation takes effect even if refresh fails.

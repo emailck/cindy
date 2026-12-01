@@ -226,7 +226,7 @@ export interface ChatDeps {
   initialModel?: string | ModelChoice;
   account?: { displayName?: string; email?: string } | null;
   catalog(): Promise<CatalogResult>;
-  openTask(request: RemoteTaskRequest): Promise<AgentSessionHandle>;
+  openTask(request: RemoteTaskRequest, signal?: AbortSignal): Promise<AgentSessionHandle>;
   tasks: TaskStore;
   saveLanguage?(language: Language): Promise<void>;
   /** Explicit per-share local trust; status and mutations revalidate membership. */
@@ -326,6 +326,7 @@ export class ChatController {
   private snapshot: ChatSnapshot;
   private t: Translate;
   private handle: AgentSessionHandle | null = null;
+  private opening: { abort: AbortController; input: QueuedMessage } | null = null;
   private sessionId: string = randomUUID();
   private resumeSessionId: string | undefined;
   private title = '';
@@ -572,9 +573,9 @@ export class ChatController {
     if (!model) { this.notice('chat.noModel', undefined, 'warn'); return; }
     const taskId = this.sessionId;
     const input = this.captureContext(message);
-    const handle = await this.ensureHandle(model);
+    const handle = await this.ensureHandle(model, input);
     if (this.sessionId !== taskId || this.snapshot.exited) return;
-    if (!handle) { this.retainInput(input, true); return; }
+    if (!handle) return;
     this.steers.clear();
     // A new request: the last turn counts toward the average, its own speed is no longer "this turn".
     this.foldSpeed();
@@ -717,8 +718,10 @@ export class ChatController {
     }
   }
 
-  private async ensureHandle(model: CatalogModel): Promise<AgentSessionHandle | null> {
+  private async ensureHandle(model: CatalogModel, input: QueuedMessage): Promise<AgentSessionHandle | null> {
     if (this.handle) return this.handle;
+    const opening = { abort: new AbortController(), input };
+    this.opening = opening;
     this.update({ phase: 'connecting' });
     try {
       const handle = await this.deps.openTask({
@@ -726,16 +729,24 @@ export class ChatController {
         effort: this.snapshot.effort, permission: this.snapshot.permission, workingDir: this.deps.workingDir,
         sessionId: this.sessionId, ...(this.resumeSessionId ? { resumeSessionId: this.resumeSessionId } : {}),
         credentialNotice: this.t('credential.notice'),
-      });
+      }, opening.abort.signal);
+      if (this.opening !== opening) {
+        await handle.close({ reason: 'navigation' }).catch(() => undefined);
+        return null;
+      }
       this.handle = handle;
       handle.setInteractionResolver((request, signal) => this.interaction(request, signal));
       void this.consume(handle);
       this.update({ phase: 'idle' });
       return handle;
     } catch (error) {
+      if (this.opening !== opening) return null;
       this.update({ phase: 'idle' });
       this.notice('chat.startFailed', { reason: this.remoteErrorText(error) }, 'error');
+      this.retainInput(input, true);
       return null;
+    } finally {
+      if (this.opening === opening) this.opening = null;
     }
   }
 
@@ -1050,6 +1061,15 @@ export class ChatController {
   }
 
   interrupt(): void {
+    if (this.opening && this.snapshot.phase === 'connecting') {
+      const { abort, input } = this.opening;
+      this.opening = null;
+      abort.abort();
+      this.update({ phase: 'idle' });
+      this.retainInput(input, true);
+      this.notice('chat.connectCancelled');
+      return;
+    }
     if (this.snapshot.phase !== 'running' || !this.handle) return;
     this.stoppingSteers.clear();
     for (const [id, input] of this.steers) this.stoppingSteers.set(id, input);
@@ -1071,7 +1091,7 @@ export class ChatController {
   /** Ctrl+C: close a prompt, interrupt a turn, then require a second press to exit. */
   ctrlC(): void {
     if (this.pending) { this.cancelPrompt(); return; }
-    if (this.snapshot.phase === 'running') { this.interrupt(); return; }
+    if (this.snapshot.phase !== 'idle') { this.interrupt(); return; }
     if (this.snapshot.exitArmed) { void this.exit(); return; }
     this.update({ exitArmed: true });
     this.exitTimer = setTimeout(() => this.update({ exitArmed: false }), 2_000);
@@ -1083,6 +1103,9 @@ export class ChatController {
     if (this.exitTimer) clearTimeout(this.exitTimer);
     this.cancelPrompt();
     this.localAbort?.abort();
+    const opening = this.opening;
+    this.opening = null;
+    opening?.abort.abort();
     this.saveTranscript();
     const handle = this.handle;
     this.handle = null;
