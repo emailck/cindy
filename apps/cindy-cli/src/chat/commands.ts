@@ -17,6 +17,7 @@ export const COMMAND_REGISTRY = [
   { name: 'lang', aliases: [], descriptionKey: 'cmd.lang', parameterHint: '[en|zh]', availability: 'any', action: 'lang' },
   { name: 'theme', aliases: [], descriptionKey: 'cmd.theme', parameterHint: '[auto|dark|light|ansi]', availability: 'any', action: 'theme' },
   { name: 'exit', aliases: ['quit'], descriptionKey: 'cmd.exit', parameterHint: '', availability: 'any', action: 'exit' },
+  { name: 'retry', aliases: [], descriptionKey: 'cmd.retry', parameterHint: '[discard]', availability: 'idle', action: 'retry' },
 ] as const satisfies ReadonlyArray<{ name: string; aliases: readonly string[]; descriptionKey: MessageKey; parameterHint: string; availability: 'idle' | 'any'; action: string }>;
 
 export type CommandDefinition = (typeof COMMAND_REGISTRY)[number];

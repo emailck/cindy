@@ -443,8 +443,11 @@ describe('terminal UI', () => {
 
   it('reaches earlier runs\' inputs with Ctrl+R and remembers what is sent', async () => {
     const add = vi.fn(async () => {});
+    // ca2dc0221a: only accepted messages enter the next process's input history.
+    const handle = { send: vi.fn(async () => {}), setInteractionResolver() {},
+      events: async function* () { yield* []; } } as unknown as AgentSessionHandle;
     const controller = new ChatController({ workingDir: '/project', language: 'en', permission: 'full',
-      catalog: async () => ({ models: [model('claude-a')], unavailable: [] }), openTask: async () => { throw new Error('unused'); },
+      catalog: async () => ({ models: [model('claude-a')], unavailable: [] }), openTask: async () => handle,
       tasks: { list: async () => [], save: async () => {} }, history: { load: async () => ['deploy staging', 'run tests', 'deploy prod'], add } });
     const submit = vi.spyOn(controller, 'submit');
     const ui = render(<App controller={controller} header="Cindy" />);

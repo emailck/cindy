@@ -6,8 +6,11 @@
  */
 import { randomUUID } from 'node:crypto';
 import path from 'node:path';
+import { DeviceLinkError } from '@cindy/device-link';
+import { TurnDispatchRejectedError } from '@cindy/maker-core';
 import type { AgentEvent, AgentSessionHandle, AskUserQuestionItem, Effort, InteractionDecision, InteractionRequest, UserContentBlock, UserMessage } from '@cindy/maker-core';
 import { readTokenSpeedSnapshot } from '@cindy/maker-shared/usage-format';
+import { RemoteAgentRemoteError } from '@cindy/remote-agent-host/controller/runClient';
 import { parseShareAgentDeviceId, type CatalogModel, type CatalogResult, type CatalogSource } from '../catalog';
 import { createTranslator, type Language, type MessageKey, type Translate } from '../i18n';
 import type { ModelChoice, PermissionChoice } from '../profile';
@@ -35,7 +38,8 @@ export interface GroupItem { id: string; name: string; summary: string; result?:
 export interface ImageAttachment { path: string; mimeType: string }
 
 /** A message to send: what goes to the Agent, what the transcript shows, and images going with it. */
-export interface Outgoing { text: string; display?: string; images?: readonly ImageAttachment[] }
+interface Outgoing { text: string; display?: string; images?: readonly ImageAttachment[]; context?: string[] }
+type InputExtras = { display?: string; images?: readonly ImageAttachment[]; editedId?: string };
 
 export type Line =
   | { id: string; kind: 'user'; text: string; /** Sent into the running turn (插话). */ steer?: boolean }
@@ -148,6 +152,8 @@ export interface ChatSnapshot {
   queue: readonly QueuedMessage[];
   /** Interrupts and errors pause the queue (Desktop parity); Enter on an empty line resumes. */
   queuePaused: boolean;
+  /** Keep reply lines live until the send receipt can be placed before them. */
+  pendingInputLine?: number;
   exitArmed: boolean;
   exited: boolean;
   /** Status bar figures for the open task; null until the Agent reports usage. */
@@ -194,7 +200,16 @@ export function cacheHitRate(tokens: TokenTotals): number | null {
 
 interface SpeedSample { tokens: number; ms: number }
 
-export interface QueuedMessage extends Outgoing { id: string }
+export interface QueuedMessage extends Outgoing { id: string; delivery?: 'failed' | 'unconfirmed' }
+
+function definitelyUnsent(error: unknown): boolean {
+  if (error instanceof TurnDispatchRejectedError) return true;
+  const linkError = error instanceof DeviceLinkError ? error : error instanceof Error ? error.cause : undefined;
+  if (linkError instanceof DeviceLinkError && linkError.inFlight === false) return true;
+  const code = error instanceof RemoteAgentRemoteError ? error.info.code : (error as { code?: unknown } | null)?.code;
+  return code === 'TURN_DISPATCH_REJECTED' || code === 'REMOTE_AGENT_PROVIDER_NOT_ALLOWED'
+    || code === 'REMOTE_AGENT_EXPIRED' || code === 'ACCESS_REVOKED' || code === 'REMOTE_AGENT_PEER_TOO_OLD';
+}
 
 /** Output of a `!command`; exitCode is null when it was stopped or could not start. */
 export interface LocalResult { output: string; exitCode: number | null }
@@ -321,6 +336,7 @@ export class ChatController {
   private thinkingStarted: number | null = null;
   /** `!command` outputs not sent yet, and the one running. */
   private localContext: string[] = [];
+  private editingQueued: QueuedMessage | null = null;
   private localAbort: AbortController | null = null;
   /** `@` completion: project paths, loaded on first use. */
   private files: string[] | null = null;
@@ -404,7 +420,7 @@ export class ChatController {
    * Typed input. `extra` carries what the input box resolved: the text the transcript shows (pasted text stays
    * a placeholder there) and images pasted into the message.
    */
-  async submit(raw: string, extra: { display?: string; images?: readonly ImageAttachment[] } = {}): Promise<void> {
+  async submit(raw: string, extra: InputExtras = {}): Promise<void> {
     const text = raw.trim();
     if (!text && !extra.images?.length) { if (!this.pending) this.resumeQueue(); return; }
     if (this.pending?.kind === 'question') { this.answerQuestion(text); return; }
@@ -413,33 +429,50 @@ export class ChatController {
     if (this.pending) return;
     if (text.startsWith('/')) { await this.command(text); return; }
     if (text.startsWith('!')) { await this.runLocal(text.slice(1).trim()); return; }
-    const message: Outgoing = { text, ...(extra.display && extra.display.trim() !== text ? { display: extra.display.trim() } : {}), ...(extra.images?.length ? { images: extra.images } : {}) };
+    const message = this.outgoing(text, extra);
     // Typing during a turn queues the message (Desktop 「排队发送」); Ctrl+S steers instead.
-    if (this.snapshot.phase !== 'idle') { this.enqueue(message); return; }
+    if (this.snapshot.phase !== 'idle' || this.snapshot.pendingInputLine !== undefined || this.snapshot.queue[0]?.delivery) { this.enqueue(message); return; }
     await this.send(message);
   }
 
-  private enqueue(message: Outgoing) { this.update({ queue: [...this.snapshot.queue, { ...message, id: randomUUID() }] }); }
+  private outgoing(text: string, extra: InputExtras): QueuedMessage {
+    const edited = this.editingQueued?.id === extra.editedId ? this.editingQueued : null;
+    this.editingQueued = null;
+    return { id: edited?.id ?? randomUUID(), text,
+      ...(edited?.context ? { context: edited.context } : {}),
+      ...(extra.display && extra.display.trim() !== text ? { display: extra.display.trim() } : {}),
+      ...(extra.images?.length ? { images: extra.images } : {}) };
+  }
+
+  private enqueue(message: QueuedMessage) { this.update({ queue: [...this.snapshot.queue, message] }); }
 
   /** ↑ on an empty line: take the last queued message back into the editor (as it was shown). */
   popQueued(): QueuedMessage | null {
     const queue = this.snapshot.queue;
-    const last = queue.at(-1);
-    if (!last) return null;
-    this.update({ queue: queue.slice(0, -1), ...(queue.length === 1 ? { queuePaused: false } : {}) });
-    return last;
+    const item = queue[0]?.delivery === 'failed' ? queue[0] : queue.findLast(entry => entry.delivery === undefined);
+    if (!item) return null;
+    this.editingQueued = item;
+    this.removeQueued(item);
+    return item;
+  }
+
+  private removeQueued(message: QueuedMessage) {
+    const queue = this.snapshot.queue.filter(item => item.id !== message.id);
+    this.update({ queue, ...(queue.length === 0 ? { queuePaused: false } : {}) });
   }
 
   /** Sends the next queued message when idle and not paused. */
   resumeQueue(): void {
+    if (this.snapshot.queue[0]?.delivery) return;
     if (this.snapshot.queuePaused) this.update({ queuePaused: false });
     this.drainQueue();
   }
 
   private drainQueue() {
-    const [next, ...rest] = this.snapshot.queue;
-    if (!next || this.snapshot.queuePaused || this.snapshot.phase !== 'idle' || this.pending || this.snapshot.exited) return;
-    this.update({ queue: rest });
+    const [next] = this.snapshot.queue;
+    if (!next || next.delivery || this.snapshot.queuePaused || this.snapshot.phase !== 'idle'
+      || this.snapshot.pendingInputLine !== undefined || this.pending || this.snapshot.exited) return;
+    this.removeQueued(next);
     void this.send(next);
   }
 
@@ -448,24 +481,28 @@ export class ChatController {
    * after its current action. Empty input steers the first queued message. When nothing is running,
    * the message is simply sent.
    */
-  async steer(raw: string, extra: { display?: string; images?: readonly ImageAttachment[] } = {}): Promise<'steered' | 'sent' | 'queued' | 'none'> {
+  async steer(raw: string, extra: InputExtras = {}): Promise<'steered' | 'sent' | 'queued' | 'none'> {
     const typed = raw.trim();
     const queued = !typed && !extra.images?.length ? this.snapshot.queue[0] : undefined;
-    const message: Outgoing = queued ?? { text: typed, ...(extra.display && extra.display.trim() !== typed ? { display: extra.display.trim() } : {}), ...(extra.images?.length ? { images: extra.images } : {}) };
+    if (queued?.delivery) return 'none';
+    const message = queued ?? this.outgoing(typed, extra);
     if ((!message.text && !message.images?.length) || this.pending) return 'none';
     if (message.text.startsWith('/') || message.text.startsWith('!')) { await this.submit(message.text); return 'sent'; }
-    if (queued) this.update({ queue: this.snapshot.queue.slice(1) });
+    if (queued) this.removeQueued(queued);
     const handle = this.handle;
     if (this.snapshot.phase !== 'running' || !handle) { await this.send(message); return 'sent'; }
+    const taskId = this.sessionId;
+    const input = this.captureContext(message);
     try {
-      await handle.steer(this.userMessage(message));
+      await handle.steer(this.userMessage(input));
+      if (this.sessionId !== taskId || this.snapshot.exited) return 'none';
       this.commitLive();
       this.push({ kind: 'user', text: message.display ?? message.text, steer: true });
+      this.rememberInput(message.text);
       return 'steered';
-    } catch {
-      // Never lose the message: it goes to the front of the queue.
-      this.update({ queue: [{ ...message, id: randomUUID() }, ...this.snapshot.queue] });
-      this.notice('chat.steerFailed', undefined, 'warn');
+    } catch (error) {
+      if (this.sessionId !== taskId || this.snapshot.exited) return 'none';
+      this.retainInput(input, definitelyUnsent(error));
       return 'queued';
     }
   }
@@ -482,10 +519,15 @@ export class ChatController {
    * paths and pasted images go along as blocks (the remote proxy maps paths and sends image bytes, as for Desktop).
    * Plain text stays a string.
    */
-  private userMessage(message: Outgoing): UserMessage {
+  private captureContext(message: QueuedMessage): QueuedMessage {
+    if (message.context) return message;
     const context = this.localContext.splice(0);
     if (context.length) this.update({ localPending: 0 });
-    const text = [...context, message.text].filter(Boolean).join('\n\n');
+    return { ...message, context };
+  }
+
+  private userMessage(message: Outgoing): UserMessage {
+    const text = [...message.context ?? [], message.text].filter(Boolean).join('\n\n');
     const blocks: UserContentBlock[] = [];
     const seen = new Set<string>();
     for (const mention of mentionPaths(message.text)) {
@@ -499,22 +541,49 @@ export class ChatController {
     return { type: 'user', content: blocks.length ? [{ type: 'text', text }, ...blocks] : text };
   }
 
-  private async send(message: Outgoing): Promise<void> {
-    if (this.snapshot.phase !== 'idle') { this.enqueue(message); return; }
+  private retainInput(message: QueuedMessage, unsent: boolean): void {
+    const item: QueuedMessage = { ...message, delivery: unsent ? 'failed' : 'unconfirmed' };
+    this.update({ queue: [item, ...this.snapshot.queue], queuePaused: true });
+    this.notice(unsent ? 'chat.notSent' : 'chat.deliveryUnknown', undefined, 'warn');
+  }
+
+  private async send(message: QueuedMessage): Promise<void> {
+    if (this.snapshot.phase !== 'idle' || this.snapshot.pendingInputLine !== undefined) { this.enqueue(message); return; }
     const model = this.snapshot.model;
     if (!model) { this.notice('chat.noModel', undefined, 'warn'); return; }
-    this.push({ kind: 'user', text: message.display ?? message.text });
-    if (!this.title) this.title = taskTitle(message.display ?? message.text);
+    const taskId = this.sessionId;
+    const input = this.captureContext(message);
     const handle = await this.ensureHandle(model);
-    if (!handle) return;
+    if (this.sessionId !== taskId || this.snapshot.exited) return;
+    if (!handle) { this.retainInput(input, true); return; }
     // A new request: the last turn counts toward the average, its own speed is no longer "this turn".
     this.foldSpeed();
     const usage = this.snapshot.usage;
-    this.update({ phase: 'running', thinking: false, turnStartedAt: (this.deps.now ?? Date.now)(), ...(usage ? { usage: { ...usage, turnRate: null } } : {}) });
-    try { await handle.send(this.userMessage(message)); }
-    catch (error) {
+    const index = this.snapshot.lines.length;
+    this.update({ pendingInputLine: index, phase: 'running', thinking: false, turnStartedAt: (this.deps.now ?? Date.now)(), ...(usage ? { usage: { ...usage, turnRate: null } } : {}) });
+    try {
+      await handle.send(this.userMessage(input));
+      if (this.sessionId !== taskId || this.snapshot.exited) return;
+      const text = message.display ?? message.text;
+      if (!this.title) this.title = taskTitle(text);
+      const lines = [...this.snapshot.lines];
+      lines.splice(index, 0, { id: message.id, kind: 'user', text });
+      this.update({ lines });
+      this.rememberInput(message.text);
+    } catch (error) {
+      if (this.sessionId !== taskId || this.snapshot.exited) return;
+      this.retainInput(input, definitelyUnsent(error));
       this.notice('chat.error', { message: errorText(error) }, 'error');
       this.finishTurn('error');
+    } finally {
+      if (this.sessionId === taskId && !this.snapshot.exited) {
+        this.update({ pendingInputLine: undefined });
+        if (this.snapshot.phase === 'idle') {
+          this.saveTranscript();
+          if (this.title) void this.record();
+          this.drainQueue();
+        }
+      }
     }
   }
 
@@ -554,6 +623,10 @@ export class ChatController {
   /** Remembers a sent input for later runs; a failure to save never disturbs the session. */
   remember(text: string): void {
     if (text.trim()) void this.deps.history?.add(this.deps.workingDir, text).catch(() => undefined);
+  }
+
+  private rememberInput(text: string): void {
+    this.remember(text.replace(/\[(?:Image|图片) #\d+\]/g, '').replace(/[ \t]{2,}/g, ' ').trim());
   }
 
   /** The task's totals for the line printed on exit; null when no task was started. */
@@ -931,7 +1004,7 @@ export class ChatController {
   private async record(): Promise<void> {
     const model = this.snapshot.model;
     const handle = this.handle;
-    if (!model || !handle) return;
+    if (!model || !handle || !this.title) return;
     if (handle.id) this.resumeSessionId = handle.id;
     const record: TaskRecord = { sessionId: this.sessionId, workingDir: this.deps.workingDir, target: model.target, targetLabel: model.targetLabel,
       agent: model.agent, providerId: model.providerId, model: model.model, title: this.title || '…', updatedAt: (this.deps.now ?? Date.now)(),
@@ -1142,6 +1215,17 @@ export class ChatController {
     const busy = !commandAvailable(command, this.snapshot.phase);
     if (busy) { this.notice('chat.busy', undefined, 'warn'); return; }
     switch (command.action) {
+      case 'retry': {
+        const [item] = this.snapshot.queue;
+        if (!item?.delivery || this.snapshot.pendingInputLine !== undefined || (arg && arg !== 'discard')) {
+          this.notice('chat.retryUnavailable', undefined, 'warn'); return;
+        }
+        if (arg === 'discard') { this.removeQueued(item); return; }
+        if (item.delivery === 'unconfirmed') { this.notice('chat.deliveryUnknown', undefined, 'warn'); return; }
+        this.removeQueued(item);
+        this.update({ queuePaused: false });
+        return this.send({ ...item, delivery: undefined });
+      }
       case 'trust': {
         const model = this.snapshot.model;
         const shareId = model?.shared ? parseShareAgentDeviceId(model.target) : null;
@@ -1365,9 +1449,11 @@ export class ChatController {
     this.thinkingStarted = null;
     // `!command` output belongs to the task it was meant for.
     this.localContext = [];
+    this.editingQueued = null;
     this.workMs = 0;
     this.turns = 0;
-    this.update({ live: '', liveCont: false, liveCode: false, phase: 'idle', thinking: false, turnStartedAt: null, usage: null, localPending: 0 });
+    this.update({ live: '', liveCont: false, liveCode: false, phase: 'idle', thinking: false, turnStartedAt: null, usage: null,
+      localPending: 0, queue: [], queuePaused: false, pendingInputLine: undefined });
     this.persisted = this.snapshot.lines.length;
   }
 
@@ -1376,7 +1462,7 @@ export class ChatController {
    * thinking, local commands and errors, with long outputs cut. Nothing is saved before the first message.
    */
   private saveTranscript() {
-    const lines = this.snapshot.lines;
+    const lines = this.snapshot.lines.slice(0, this.snapshot.pendingInputLine ?? this.snapshot.lines.length);
     const fresh = lines.slice(this.persisted);
     this.persisted = lines.length;
     if (!this.title || !this.deps.tasks.appendTranscript) return;

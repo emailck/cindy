@@ -12,7 +12,8 @@
  * - tier：unit（假会话句柄、内存任务记录；无网络）。
  * - 实测耗时：单文件 vitest run 1.40 秒（2026-11-16，含流式 Markdown 与命令分发回归）。
  */
-import type { AgentEvent, AgentSessionHandle, InteractionDecision, InteractionRequest, InteractionResolver } from '@cindy/maker-core';
+import { TurnDispatchRejectedError, type AgentEvent, type AgentSessionHandle, type InteractionDecision, type InteractionRequest, type InteractionResolver } from '@cindy/maker-core';
+import { DeviceLinkError } from '@cindy/device-link';
 import { describe, expect, it, vi } from 'vitest';
 import type { CatalogModel } from '../catalog';
 import type { RemoteTaskRequest } from '../session';
@@ -360,11 +361,57 @@ describe('ChatController', () => {
     expect(controller.getSnapshot().lines.at(-1)).toMatchObject({ kind: 'user', text: 'look at README first', steer: true });
 
     await controller.submit('later');
-    session.handle.steer.mockRejectedValueOnce(new Error('busy'));
+    session.handle.steer.mockRejectedValueOnce(new TurnDispatchRejectedError('busy'));
     expect(await controller.steer('')).toBe('queued');
     expect(controller.getSnapshot().queue.map(item => item.text)).toEqual(['later']);
     expect(controller.popQueued()).toMatchObject({ text: 'later' });
     expect(controller.getSnapshot().queue).toEqual([]);
+  });
+
+  // Unit: upstream ca2dc0221a, 8f65023b53, 6f15410b18, 1d2732dd3d,
+  // 6ef47d41d8 and efabd6b027. Normal queue tests always opened the
+  // handle and ACKed send. Check one failure and an explicit retry at the CLI boundary.
+  it.each(['open', 'unwritten', 'unconfirmed'] as const)('retains input with the correct retry state after %s', async stage => {
+    const session = fakeHandle();
+    const timeout = Object.assign(new DeviceLinkError('INVOKE_TIMEOUT', 'no receipt'), { inFlight: stage === 'unconfirmed' });
+    const openTask = vi.fn(async () => session.handle);
+    if (stage === 'open') openTask.mockRejectedValueOnce(new Error('open failed'));
+    else session.handle.send.mockRejectedValueOnce(new Error('call failed', { cause: timeout }));
+    const history = { load: async () => [], add: vi.fn(async () => {}) };
+    const { controller } = setup([model('vps', 'claude-a')], [], [], { openTask, history });
+    await controller.init();
+    await controller.submit('retain me');
+    expect(controller.getSnapshot().queue[0]).toMatchObject({
+      text: 'retain me', delivery: stage === 'unconfirmed' ? 'unconfirmed' : 'failed',
+    });
+    expect(controller.getSnapshot().lines.some(line => line.kind === 'user')).toBe(false);
+    expect(history.add).not.toHaveBeenCalled();
+    await controller.submit('');
+    expect(session.handle.send).toHaveBeenCalledTimes(stage === 'open' ? 0 : 1);
+    await controller.submit('/retry');
+    expect(session.handle.send).toHaveBeenCalledTimes(stage === 'unwritten' ? 2 : 1);
+    if (stage === 'unconfirmed') {
+      expect(controller.getSnapshot().queue).toHaveLength(1);
+      await controller.submit('/retry discard');
+    }
+    expect(controller.getSnapshot().queue).toEqual([]);
+  });
+
+  // Unit: fceffd8219. A refused steer settles that input alone; a live
+  // turn can still emit an ordinary reply and complete.
+  it('pauses a rejected steer without failing the running reply', async () => {
+    const session = fakeHandle();
+    const { controller } = setup([model('vps', 'claude-a')], [session]);
+    await controller.init();
+    await controller.submit('start');
+    session.handle.steer.mockRejectedValueOnce(new TurnDispatchRejectedError('permission denied'));
+    await controller.steer('steer me');
+    expect(controller.getSnapshot()).toMatchObject({ phase: 'running', queuePaused: true, queue: [{ text: 'steer me', delivery: 'failed' }] });
+    session.push({ type: 'text', data: { text: 'original reply', isFinal: true } });
+    session.push({ type: 'done', data: {} });
+    await controller.waitForTurn();
+    expect(controller.getSnapshot().lines).toContainEqual(expect.objectContaining({ kind: 'assistant', text: 'original reply' }));
+    expect(session.handle.send).toHaveBeenCalledOnce();
   });
 
   it('answers multi-select questions, sends plan feedback, and cycles permission modes', async () => {

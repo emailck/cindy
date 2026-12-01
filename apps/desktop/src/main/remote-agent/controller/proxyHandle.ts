@@ -249,6 +249,8 @@ export interface RemoteHandleDeps {
   log?: { warn(message: string, meta?: Record<string, unknown>): void };
   /** 供应商组(分享的人)：这次发送要不要告诉对方开始新的一轮(用户亲自接手过)。 */
   takeGroupNewRound?(): boolean;
+  /** Only callers that propagate the transport's preSend check can use its absence as evidence. */
+  trackInputDelivery?: boolean;
 }
 
 /** 本机自己发起的确认的内容(确认卡上显示的工具、参数与说明)。 */
@@ -390,7 +392,7 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
     }
   };
 
-  async function sendLike(method: 'send' | 'steer', message: UserMessage, opts?: SendOptions): Promise<void> {
+  async function sendLike(method: 'send' | 'steer', message: UserMessage, opts?: SendOptions, onDispatch?: () => void): Promise<void> {
     const encoded = await encodeSendOptions(opts, readImage);
     const wireMessage = await encodeUserMessage(message, readImage);
     const projectMessage = (wire: typeof wireMessage) => {
@@ -429,12 +431,12 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
     }
     try {
       // Keep Session cancellation local; AbortSignal is never part of the wire payload.
-      await client.callWithId(callId, method, [wireMessage, encoded.wire], opts?.signal);
+      await client.callWithId(callId, method, [wireMessage, encoded.wire], opts?.signal, onDispatch);
       if (method === 'send') terminalOwnership.acceptSend(callId);
     } catch (error) {
       // The ordered error/done below already settles this send. Do not race it with
       // a second send rejection that can replace the host-owned recovery receipt.
-      if (method !== 'send' || beforeInterruption === interruption) {
+      if (method !== 'send' || beforeInterruption === interruption || deps.trackInputDelivery) {
         if (method === 'send') {
           if (sendOwnerOptions === opts && terminalOwnership.isDispatchCurrent(callId)
             && !disposed && !teardownRequested) {
@@ -456,8 +458,14 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
 
   async function sendLikeTracked(method: 'send' | 'steer', message: UserMessage, opts?: SendOptions): Promise<void> {
     const end = link.begin();
+    let dispatched = false;
     try {
-      await sendLike(method, message, opts);
+      await sendLike(method, message, opts, deps.trackInputDelivery ? () => { dispatched = true; } : undefined);
+    } catch (error) {
+      if (deps.trackInputDelivery && !dispatched && !(error instanceof TurnDispatchRejectedError)) {
+        throw new TurnDispatchRejectedError(error instanceof Error ? error.message : String(error), { cause: error });
+      }
+      throw error;
     } finally {
       end();
     }

@@ -734,6 +734,7 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
   const chromeRef = useRef<DOMElement>(null);
   const chrome = useBoxMetrics(chromeRef);
   const draft = useRef<Editor | null>(null);
+  const editedQueueId = useRef<string | undefined>(undefined);
   const previousPrompt = useRef<Prompt | null>(null);
   useLayoutEffect(() => {
     if (prompt && !previousPrompt.current) { draft.current = editor; setEditor({ value: '', cursor: 0 }); }
@@ -853,14 +854,16 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
       if (prompt) controller.cancelPrompt();
       else if (controller.stopLocal()) { /* stopped the local command */ }
       else if (snapshot.phase === 'running') controller.interrupt();
-      else setEditor({ value: '', cursor: 0 });
+      else { editedQueueId.current = undefined; setEditor({ value: '', cursor: 0 }); }
       return;
     }
     if (!prompt && key.tab && key.shift) { void controller.cyclePermission(); return; }
     if (!prompt && key.ctrl && input === 's') {
       const { text, extra } = resolve(editor.value);
       setEditor({ value: '', cursor: 0 });
-      void controller.steer(text, extra);
+      const editedId = editedQueueId.current;
+      editedQueueId.current = undefined;
+      void controller.steer(text, editedId ? { ...extra, editedId } : extra);
       return;
     }
     // Ctrl+V (Alt+V where the terminal keeps Ctrl+V for its own paste): an image from the clipboard.
@@ -921,25 +924,31 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
     }
     // ? on an empty input opens the operations guide (Claude Code parity).
     if (input === '?' && !prompt && !editor.value) { void controller.submit('/help'); return; }
-    // ↑ on an empty line with queued messages: take the last one back for editing (Claude Code parity).
+    // ↑ edits the failed head first, or takes back the last ordinary queued message.
     if (key.upArrow && !prompt && !editor.value && snapshot.queue.length) {
       const queued = controller.popQueued();
-      if (queued) { const text = queued.display ?? queued.text; setEditor({ value: text, cursor: text.length }); }
+      if (queued) {
+        editedQueueId.current = queued.id;
+        const text = queued.display ?? queued.text;
+        setEditor({ value: text, cursor: text.length });
+      }
       return;
     }
     if (key.return) {
       if (editor.value.endsWith('\\')) { setEditor(current => ({ value: `${current.value.slice(0, -1)}\n`, cursor: current.value.length })); return; }
       const value = selected?.kind === 'command' ? `/${selected.value}` : editor.value;
       const { text, extra } = resolve(value);
-      // Messages and commands are remembered (answers to the Agent are not). Later runs get the pasted text in
-      // full; pasted images are temporary files, so their placeholders are left out.
+      // Keep this process's editor history responsive; only accepted messages
+      // are written to disk (the controller does that after acceptance).
       if (!prompt && value.trim()) {
         setHistory(entries => [...entries.filter(item => item !== value), value].slice(-HISTORY_KEEP));
-        controller.remember(text.replace(IMAGE_RE, '').replace(/[ \t]{2,}/g, ' ').trim());
+        if (text.startsWith('/') || text.startsWith('!')) controller.remember(text);
       }
       setHistoryIndex(null);
       setEditor({ value: '', cursor: 0 });
-      void controller.submit(text, extra);
+      const editedId = prompt ? undefined : editedQueueId.current;
+      if (!prompt) editedQueueId.current = undefined;
+      void controller.submit(text, editedId ? { ...extra, editedId } : extra);
       return;
     }
     if (key.tab && selected?.kind === 'command') { const value = `/${selected.value} `; setEditor({ value, cursor: value.length }); return; }
@@ -987,6 +996,7 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
     || (running && line.kind === 'group' && line.items.some(item => item.result === undefined && !item.interrupted));
   const firstPending = snapshot.lines.findIndex((line, index) => index >= committedCount.current && waiting(line));
   let boundary = firstPending < 0 ? snapshot.lines.length : firstPending;
+  if (snapshot.pendingInputLine !== undefined) boundary = Math.min(boundary, snapshot.pendingInputLine);
   const open = running ? openGroupIndex(snapshot.lines) : -1;
   if (open >= committedCount.current && open < boundary) boundary = open;
   committedCount.current = Math.max(committedCount.current, boundary);
@@ -1044,11 +1054,11 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
             {!prompt && queue.length ? (
               <Box flexDirection="column" paddingX={2}>
                 <Text {...(snapshot.queuePaused ? theme.warning : theme.muted)}>
-                  {snapshot.queuePaused ? t('chat.queuePaused', { count: queue.length }) : t('chat.queued', { count: queue.length })}
+                  {snapshot.queuePaused && !queue[0]?.delivery ? t('chat.queuePaused', { count: queue.length }) : t('chat.queued', { count: queue.length })}
                 </Text>
-                {queue.slice(0, 3).map((item, index) => <Text key={item.id} {...theme.faint} wrap="truncate-end">{`  ${index + 1}. ${(item.display ?? item.text).split('\n')[0]!.slice(0, 100)}`}</Text>)}
+                {queue.slice(0, 3).map((item, index) => <Text key={item.id} {...(item.delivery ? theme.warning : theme.faint)} wrap="truncate-end">{`  ${index + 1}. ${item.delivery ? `[${t(item.delivery === 'failed' ? 'chat.notSentTag' : 'chat.deliveryUnknownTag')}] ` : ''}${(item.display ?? item.text).split('\n')[0]!.slice(0, 100)}`}</Text>)}
                 {queue.length > 3 ? <Text {...theme.faint}>{`  ${t('chat.queueMore', { count: queue.length - 3 })}`}</Text> : null}
-                <Text {...theme.faint}>{`  ${t('chat.queueHint')}`}</Text>
+                <Text {...theme.faint}>{`  ${t(queue[0]?.delivery === 'failed' ? 'chat.retryHint' : queue[0]?.delivery === 'unconfirmed' ? 'chat.discardHint' : 'chat.queueHint')}`}</Text>
               </Box>
             ) : null}
             {snapshot.localPending && !local ? <Box paddingX={2}><Text {...theme.local}>{t('local.pendingCount', { count: snapshot.localPending })}</Text></Box> : null}

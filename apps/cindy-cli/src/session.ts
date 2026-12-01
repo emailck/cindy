@@ -134,6 +134,7 @@ export function createRemoteTaskFactory(invoke: RemoteInvoke, options: { rgPath?
       const poller = pollerFor(request.target);
       return startRemoteAgentSession(request.agent as Parameters<typeof startRemoteAgentSession>[0], opts, {
         ...(signal ? { startupSignal: signal } : {}),
+        trackInputDelivery: true,
         invoke: poller.invoke,
         poller,
         pool: poolFor(request.target),

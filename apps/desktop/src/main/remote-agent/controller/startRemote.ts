@@ -69,6 +69,7 @@ export interface PreparedRemoteMcp {
 export interface StartRemoteAgentDeps {
   /** Cancellation for this startup attempt only; never cancels other starts of the task. */
   startupSignal?: AbortSignal;
+  trackInputDelivery?: boolean;
   /** A direct share must renew the original executor's grant before reopening. */
   reconnectAuthorization?(isCurrent: () => boolean): Promise<void>;
   readImageDeliveryEpoch?(sessionId: string): Promise<number>;
@@ -1113,6 +1114,7 @@ async function prepareAndStartRemoteAgentSession(
     await connect(false, (started) => {
       firstStarted = started;
       controller = createRemoteAgentHandle({
+        trackInputDelivery: deps.trackInputDelivery,
         link,
         started,
         workspace,
