@@ -26,7 +26,8 @@ let opaque: number;
 
 function makeExecutor(
   mode: ReturnType<typeof executorGateModeFor> = 'normal',
-  extra: { aliases?: Array<{ from: string; to: string }>; now?: () => number; extractPdfText?: PdfTextExtractor; webFetch?: GuardedFetch } = {},
+  extra: { aliases?: Array<{ from: string; to: string }>; now?: () => number; extractPdfText?: PdfTextExtractor; webFetch?: GuardedFetch;
+    confirmOrdinary?: (action: ExecutorAction, signal: AbortSignal) => Promise<boolean> } = {},
 ) {
   const workspace = new ExecutorWorkspace({ workingDir: project, aliases: extra.aliases });
   const gate = new ExecutorGate(workspace, mode, extra.now);
@@ -37,6 +38,7 @@ function makeExecutor(
     tempDir: path.join(root, 'tmp'),
     ...(extra.extractPdfText ? { extractPdfText: extra.extractPdfText } : {}),
     ...(extra.webFetch ? { webFetch: extra.webFetch } : {}),
+    ...(extra.confirmOrdinary ? { confirmOrdinary: extra.confirmOrdinary } : {}),
     capture: {
       beforeWrite: async (p) => {
         captured.push(p);
@@ -373,6 +375,41 @@ describe('Claude Code style file tools', () => {
     gate.recordApproval({ kind: 'read', path: env });
     expect(text(await executor.callTool('Read', { file_path: env }))).toBe('1\tTOKEN=1');
   });
+
+  // Unit, upstream 42dd03d6f3/a5a45d2758/6a8ee107e6/190b32f3fe: normal
+  // gated writes have no local prompt in the old path. Two writes to one
+  // path must need two decisions, and stale approval must never write it.
+  it.each(['once', 'permission changed', 'cancelled', 'closed'] as const)(
+    'scopes a local file confirmation to its request (%s)', async scenario => {
+      const answer = Promise.withResolvers<boolean>();
+      const asked = Promise.withResolvers<void>();
+      const confirmOrdinary = vi.fn(() => { asked.resolve(); return answer.promise; });
+      const { executor } = makeExecutor('normal', { confirmOrdinary });
+      const file = path.join(outside, 'allowed-once.txt');
+      const signal = new AbortController();
+      const pending = executor.callTool('Write', { file_path: file, content: 'first' }, signal.signal);
+      const opened = await Promise.race([asked.promise.then(() => true), pending.then(() => false)]);
+      try {
+        expect(opened).toBe(true);
+        if (scenario === 'permission changed') executor.setGateMode('plan');
+        if (scenario === 'cancelled') signal.abort();
+        if (scenario === 'closed') await executor.close();
+        answer.resolve(true);
+        if (scenario === 'once') {
+          expect((await pending).isError).not.toBe(true);
+          confirmOrdinary.mockResolvedValueOnce(false);
+          expect((await executor.callTool('Write', { file_path: file, content: 'second' })).isError).toBe(true);
+          expect(confirmOrdinary).toHaveBeenCalledTimes(2);
+          expect(fs.readFileSync(file, 'utf8')).toBe('first');
+        } else {
+          expect((await pending).isError).toBe(true);
+          expect(fs.existsSync(file)).toBe(false);
+        }
+      } finally {
+        await executor.close();
+      }
+    },
+  );
 });
 
 describe.runIf(posix)('Claude Code style Bash', () => {

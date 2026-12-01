@@ -67,6 +67,7 @@ export interface RemoteExecutorOptions {
    * 默认只放行这一个操作；用户明确选择会话级允许后免除后续的分享凭证确认。缺省时直接拒绝。
    */
   confirm?(action: ExecutorAction, signal: AbortSignal): Promise<ExecutorConfirmation>;
+  confirmOrdinary?(action: ExecutorAction, signal: AbortSignal): Promise<boolean>;
   /** 与 confirm 一起提供：git 查看内容、打出 git 配置的命令先在本机核实，读不到凭证时不弹卡。 */
   gitCredentials?: GitCredentialHistory;
   /**
@@ -188,21 +189,22 @@ export class RemoteExecutor {
    * 没有确认通道或任务已结束时返回 false。
    */
   async confirm(action: ExecutorAction, signal?: AbortSignal): Promise<boolean> {
-    if (this.closed || signal?.aborted || !this.opts.confirm || !this.gate.needsCredentialConsent(action)) return false;
+    if (this.closed || signal?.aborted) return false;
+    const credential = this.gate.needsCredentialConsent(action);
+    if (credential ? !this.opts.confirm : !this.opts.confirmOrdinary || this.gate.wouldAllow(action)) return false;
     signal = signal
       ? AbortSignal.any([signal, this.credentialConfirmationAbort.signal])
       : this.credentialConfirmationAbort.signal;
     const permissionGeneration = this.permissionGeneration;
     // 只有要核实的 git 命令才在弹卡前等核实结果；核实通过不弹卡，也不必排在其他确认卡后面。
-    const gitCheck = this.gitReadsCheck(action, signal);
-    if (gitCheck && await gitCheck) {
-      // 核实期间任务结束、请求被取消或权限已切换：同样不放行。
-      if (this.closed || signal?.aborted || permissionGeneration !== this.permissionGeneration) return false;
-      this.gate.recordCredentialExemption(action);
+    const isCurrent = () => !this.closed && !signal.aborted && permissionGeneration === this.permissionGeneration;
+    const gitCheck = credential ? this.gitReadsCheck(action, signal) : null;
+    const gitVerified = gitCheck ? await gitCheck : false;
+    if (!isCurrent()) return false;
+    if (gitVerified && (!this.opts.confirmOrdinary || this.gate.wouldAllow(action, true))) {
+      this.gate.recordCredentialExemption(action, signal);
       return true;
     }
-    // 核实需要时间：期间请求被取消就不再排队(abort 事件不会重放给之后登记的监听)。
-    if (gitCheck && (this.closed || signal?.aborted || permissionGeneration !== this.permissionGeneration)) return false;
     // 同一任务可能并行调用工具。只排队确认，不排队执行；前一张卡建立任务授权后，
     // 后续请求重新检查，避免已经弹出的多张卡仍逐一等待用户回答。
     // 排队位置要等前一个位置放行、且自己的卡处理完才放行。
@@ -220,22 +222,33 @@ export class RemoteExecutor {
     });
     try {
       if (previous) await Promise.race([previous, aborted]);
-      if (this.closed || signal?.aborted || permissionGeneration !== this.permissionGeneration) return false;
-      // 调用方仍会重新检查普通权限上限；这里只免除已授权的分享凭证确认。
-      if (!this.gate.needsCredentialConsent(action)) return true;
-      const allowed = await Promise.race([
-        this.opts.confirm(action, signal).catch(() => false),
+      if (!isCurrent()) return false;
+      if (this.gate.wouldAllow(action)) return true;
+      let credentialCard = !gitVerified && this.gate.needsCredentialConsent(action);
+      if (!credentialCard && !this.opts.confirmOrdinary) return true;
+      const ask = (card: boolean) => Promise.race([
+        (card ? this.opts.confirm : this.opts.confirmOrdinary)?.(action, signal).catch(() => false) ?? false,
         aborted.then(() => false as const),
       ]);
-      // 等确认期间任务结束、请求被取消或权限已切换：不接受旧确认。
-      if ((allowed !== true && allowed !== 'session') || this.closed || signal?.aborted
-        || permissionGeneration !== this.permissionGeneration) return false;
-      if (allowed === 'session') {
+      let allowed = await ask(credentialCard);
+      if (!isCurrent() || (allowed !== true && allowed !== 'session')) return false;
+      if (!credentialCard && this.gate.needsCredentialConsent(action)) {
+        const safeNow = await this.gitReadsCheck(action, signal);
+        if (!isCurrent()) return false;
+        if (safeNow) this.gate.recordCredentialExemption(action, signal);
+        else if (this.gate.needsCredentialConsent(action)) {
+          credentialCard = true;
+          allowed = await ask(true);
+          if (!isCurrent() || (allowed !== true && allowed !== 'session')) return false;
+        }
+      }
+      if (allowed === 'session' && credentialCard && this.gate.needsCredentialConsent(action)) {
         this.gate.allowCredentialsForSession();
         this.opts.credentialGrant?.remember();
         if (this.gate.getMode() === 'full') return true;
       }
-      this.gate.recordApproval(action);
+      if (this.opts.confirmOrdinary) this.gate.recordLocalConfirmation(action, credentialCard, signal);
+      else this.gate.recordApproval(action);
       return true;
     } finally {
       if (onAbort) signal?.removeEventListener('abort', onAbort);
@@ -256,7 +269,7 @@ export class RemoteExecutor {
       .catch(() => false) : null;
   }
 
-  /** 检查上限；凭证类操作没有批准时先在本机问一次。 */
+  /** 检查上限；需要补问时，答案只交给本次原操作。 */
   private async decide(action: ExecutorAction, signal?: AbortSignal): Promise<ExecutorGateDecision> {
     const decision = this.gate.authorize(action);
     if (decision.ok || !(await this.confirm(action, signal))) return decision;
@@ -514,12 +527,13 @@ export class RemoteExecutor {
     const rawCommand = args.command;
     if (typeof rawCommand !== 'string' || !rawCommand.trim()) return textResult('command is required.', true);
     const command = this.workspace.mapCommand(rawCommand, resolveExecutorShell().dialect);
-    await this.authorizeTool({ kind: 'exec', command, cwd: this.shell.getCwd() }, signal);
+    const cwd = await this.shell.resolveCwd();
+    await this.authorizeTool({ kind: 'exec', command, cwd }, signal);
     const timeout = optionalNumber(args, 'timeout');
     try {
       const result = args.run_in_background === true
-        ? await this.shell.startBackground(command)
-        : await this.shell.run(command, timeout, signal);
+        ? await this.shell.startBackground(command, cwd)
+        : await this.shell.run(command, cwd, timeout, signal);
       return textResult(this.workspace.mapTextForAgent(result.text), result.isError);
     } finally {
       this.opts.capture?.noteOpaqueWrite();

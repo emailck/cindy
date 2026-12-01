@@ -857,7 +857,9 @@ export function App({ controller, header, hyperlinks = false, colorDepth = 24, c
       else { editedQueueId.current = undefined; setEditor({ value: '', cursor: 0 }); }
       return;
     }
-    if (!prompt && key.tab && key.shift) { void controller.cyclePermission(); return; }
+    if (key.tab && key.shift && (!prompt || (prompt.kind === 'permission' && prompt.localOnce))) {
+      void controller.cyclePermission(); return;
+    }
     if (!prompt && key.ctrl && input === 's') {
       const { text, extra } = resolve(editor.value);
       setEditor({ value: '', cursor: 0 });

@@ -70,6 +70,7 @@ export interface StartRemoteAgentDeps {
   /** Cancellation for this startup attempt only; never cancels other starts of the task. */
   startupSignal?: AbortSignal;
   trackInputDelivery?: boolean;
+  confirmOrdinaryOperations?: boolean;
   /** A direct share must renew the original executor's grant before reopening. */
   reconnectAuthorization?(isCurrent: () => boolean): Promise<void>;
   readImageDeliveryEpoch?(sessionId: string): Promise<number>;
@@ -245,11 +246,14 @@ const sharedGitCredentials = new GitCredentialHistory();
 
 /** 凭证类操作的确认卡：用与 Agent 自带工具同名的工具显示本机路径或命令。 */
 export function credentialConfirmation(action: ExecutorAction, description: string): LocalConfirmation {
-  const base = {
+  return executorConfirmation(action, {
     description,
     metadata: { hostOwnedConfirmation: 'shared_provider_credential' },
     suggestions: [PROVIDER_SHARE_CREDENTIAL_SESSION_APPROVAL],
-  };
+  });
+}
+
+function executorConfirmation(action: ExecutorAction, base: Omit<LocalConfirmation, 'toolName' | 'input'>): LocalConfirmation {
   switch (action.kind) {
     case 'exec':
       return { ...base, toolName: 'Bash', input: { command: action.command } };
@@ -421,6 +425,12 @@ async function prepareAndStartRemoteAgentSession(
     ...(deps.extractPdfText ? { extractPdfText: deps.extractPdfText } : {}),
     // 只有 Claude Code 经 cindy_exec 使用这组工具。
     ...(kind === 'claude-code' && deps.webFetch ? { webFetch: deps.webFetch } : {}),
+    ...(deps.confirmOrdinaryOperations ? {
+      confirmOrdinary: async (action: ExecutorAction, signal: AbortSignal) =>
+        (await controller?.confirm(executorConfirmation(action, {
+          metadata: { hostOwnedConfirmation: 'local_executor_once' },
+        }), signal)) === true,
+    } : {}),
     ...(credentialConsent
       ? {
           confirm: async (action: ExecutorAction, signal: AbortSignal) =>
@@ -524,7 +534,7 @@ async function prepareAndStartRemoteAgentSession(
         cwd: workspace.workingDir,
         workspace,
         authorize: (action) => executor.check(action),
-        ...(credentialConsent ? { confirm: (action: ExecutorAction) => executor.confirm(action) } : {}),
+        ...(credentialConsent || deps.confirmOrdinaryOperations ? { confirm: (action: ExecutorAction) => executor.confirm(action) } : {}),
         push: async (frames) => {
           await active?.push(frames);
         },

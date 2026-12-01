@@ -55,6 +55,8 @@ interface Approval {
   key: string;
   expiresAt: number;
   credential: boolean;
+  oneShotAction?: ExecutorAction;
+  signal?: AbortSignal;
 }
 
 export function executorGateModeFor(
@@ -119,7 +121,7 @@ export class ExecutorGate {
     this.credentialsAllowedForSession = false;
     this.credentialExemptions = [];
     // 同一路径的临时批准也必须撤销，否则它会在 TTL 内绕过恢复后的凭证确认。
-    this.approvals = this.approvals.filter((approval) => !approval.credential);
+    this.approvals = this.approvals.filter((approval) => !approval.credential && !approval.oneShotAction);
     this.mode = mode;
   }
 
@@ -156,13 +158,22 @@ export class ExecutorGate {
     if (this.approvals.length > MAX_APPROVALS) this.approvals.splice(0, this.approvals.length - MAX_APPROVALS);
   }
 
-  recordCredentialExemption(action: ExecutorAction): void {
+  recordLocalConfirmation(action: ExecutorAction, credential: boolean, signal: AbortSignal): void {
+    this.prune();
+    this.approvals.push({ ...approvalOf(action), oneShotAction: action, signal, credential,
+      expiresAt: this.now() + EXECUTOR_APPROVAL_TTL_MS });
+    if (this.approvals.length > MAX_APPROVALS) this.approvals.splice(0, this.approvals.length - MAX_APPROVALS);
+  }
+
+  recordCredentialExemption(action: ExecutorAction, signal?: AbortSignal): void {
     if (!this.isCredentialAction(action)) return;
     this.prune();
     this.credentialExemptions.push({
       ...approvalOf(action),
       expiresAt: this.now() + EXECUTOR_APPROVAL_TTL_MS,
       credential: true,
+      oneShotAction: action,
+      signal,
     });
     if (this.credentialExemptions.length > MAX_APPROVALS) {
       this.credentialExemptions.splice(0, this.credentialExemptions.length - MAX_APPROVALS);
@@ -204,14 +215,22 @@ export class ExecutorGate {
   }
 
   authorize(action: ExecutorAction): ExecutorGateDecision {
-    let credential = this.needsCredentialConsent(action);
-    if (credential && this.consumeCredentialExemption(action) && this.credentialGitReads(action) !== null) credential = false;
+    return this.evaluate(action, true);
+  }
+
+  wouldAllow(action: ExecutorAction, gitVerified = false): boolean {
+    return this.evaluate(action, false, gitVerified).ok;
+  }
+
+  private evaluate(action: ExecutorAction, take: boolean, gitVerified = false): ExecutorGateDecision {
+    let credential = !gitVerified && this.needsCredentialConsent(action);
+    if (credential && this.consumeCredentialExemption(action, take) && this.credentialGitReads(action) !== null) credential = false;
     if (this.mode === 'full' && !credential) return { ok: true, elevated: true };
     // 抓取网页：本机用户批准过这个地址就放开内网。公网样式的域名也可能解析到内网(公司内网域名)，
     // 只看地址文本判定为不必问，但抓取时会按 DNS 结果被拦下。
-    if (action.kind === 'fetch' && this.consume(action)) return { ok: true, elevated: true };
+    if (action.kind === 'fetch' && this.consume(action, false, take)) return { ok: true, elevated: true };
     if (!credential && !this.requiresApproval(action)) return { ok: true };
-    if (this.consume(action, credential)) return { ok: true, elevated: true };
+    if (this.consume(action, credential, take)) return { ok: true, elevated: true };
     return { ok: false, reason: this.deniedReason(action) };
   }
 
@@ -248,28 +267,30 @@ export class ExecutorGate {
     return action.scope === 'tree' && !this.workspace.contains(action.path);
   }
 
-  private consume(action: ExecutorAction, credential = false): boolean {
+  private consume(action: ExecutorAction, credential: boolean, take: boolean): boolean {
     this.prune();
     const { kind, key } = approvalOf(action);
     const index = this.approvals.findIndex((approval) => approval.kind === kind && approval.key === key
+      && (!approval.oneShotAction || approval.oneShotAction === action)
       && (!credential || approval.credential));
     if (index < 0) return false;
-    if (kind !== 'path') this.approvals.splice(index, 1);
+    if (take && (kind !== 'path' || this.approvals[index]?.oneShotAction)) this.approvals.splice(index, 1);
     return true;
   }
 
-  private consumeCredentialExemption(action: ExecutorAction): boolean {
+  private consumeCredentialExemption(action: ExecutorAction, take: boolean): boolean {
     this.prune();
     const { kind, key } = approvalOf(action);
-    const index = this.credentialExemptions.findIndex((approval) => approval.kind === kind && approval.key === key);
+    const index = this.credentialExemptions.findIndex((approval) =>
+      approval.oneShotAction === action && approval.kind === kind && approval.key === key);
     if (index < 0) return false;
-    this.credentialExemptions.splice(index, 1);
+    if (take) this.credentialExemptions.splice(index, 1);
     return true;
   }
 
   private prune(): void {
     const t = this.now();
-    this.approvals = this.approvals.filter((approval) => approval.expiresAt > t);
-    this.credentialExemptions = this.credentialExemptions.filter((approval) => approval.expiresAt > t);
+    this.approvals = this.approvals.filter((approval) => approval.expiresAt > t && !approval.signal?.aborted);
+    this.credentialExemptions = this.credentialExemptions.filter((approval) => approval.expiresAt > t && !approval.signal?.aborted);
   }
 }

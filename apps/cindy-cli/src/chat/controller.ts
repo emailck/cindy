@@ -115,7 +115,7 @@ export function groupModels(models: readonly CatalogModel[]): ProviderGroup[] {
 export type Prompt =
   | { kind: 'picker'; title: string; choices: Choice[]; index: number; /** Esc returns to the previous step. */ back?: boolean; searchable?: boolean }
   /** feedback: typed text denies the call and tells the Agent why (not for confirmations this computer owns). */
-  | { kind: 'permission'; title: string; summary: string; description?: string; preview?: PermissionPreview; choices: Choice[]; index: number; feedback: boolean }
+  | { kind: 'permission'; title: string; summary: string; description?: string; preview?: PermissionPreview; choices: Choice[]; index: number; feedback: boolean; localOnce?: boolean }
   | { kind: 'question'; question: AskUserQuestionItem; position: string; choices: Choice[]; index: number; /** Multi-select: toggled option indexes. */ selected: number[] }
   | { kind: 'plan'; plan: string; choices: Choice[]; index: number };
 
@@ -517,7 +517,9 @@ export class ChatController {
 
   /** Shift+Tab: full → normal → plan → full. */
   async cyclePermission(): Promise<void> {
-    if (this.pending) return;
+    const prompt = this.snapshot.prompt;
+    if (prompt?.kind === 'permission' && prompt.localOnce) this.cancelPrompt();
+    else if (this.pending) return;
     const order: PermissionChoice[] = ['full', 'normal', 'plan'];
     await this.setPermission(order[(order.indexOf(this.snapshot.permission) + 1) % order.length]!);
   }
@@ -1171,9 +1173,10 @@ export class ChatController {
       const started = this.snapshot.turnStartedAt;
       if (started !== null && (this.deps.now ?? Date.now)() - started >= NOTIFY_AFTER_MS) this.deps.notify?.('waiting');
       if (request.kind === 'permission') {
+        const localOnce = request.metadata?.hostOwnedConfirmation === 'local_executor_once';
         const decisions: InteractionDecision[] = [{ kind: 'permission', behavior: 'allow' }];
         const choices: Choice[] = [{ label: this.t('ask.allowOnce') }];
-        if (Array.isArray(request.suggestions) && request.suggestions.length) {
+        if (!localOnce && Array.isArray(request.suggestions) && request.suggestions.length) {
           decisions.push({ kind: 'permission', behavior: 'allow', permissionUpdates: request.suggestions });
           choices.push({ label: this.t('ask.allowSession') });
         }
@@ -1186,7 +1189,7 @@ export class ChatController {
           summary: preview?.kind === 'command' ? '' : toolSummary(request.input),
           ...(request.description ? { description: request.description } : {}), ...(preview ? { preview } : {}), choices, index: 0,
           // Confirmations this computer raises (shared-provider credentials) answer yes or no only; a reason would be lost.
-          feedback: request.metadata?.hostOwnedConfirmation === undefined } });
+          feedback: request.metadata?.hostOwnedConfirmation === undefined, ...(localOnce ? { localOnce } : {}) } });
       } else if (request.kind === 'ask_user_question') {
         this.pending = { kind: 'question', queue: [...request.questions], answers: {}, resolve: settle };
         this.nextQuestion();
