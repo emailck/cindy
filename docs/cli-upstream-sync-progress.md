@@ -183,3 +183,31 @@ Agent-Net、共享生图、插件引擎、订阅账号池。Claude 遥测默认�
 - `apps/cindy-host`：103 通过、9 跳过、4 失败，失败的是此前记录过的 Windows 既有失败（`share-quota.test.ts` 2 项、
   `runtime.integration.test.ts` 2 项），与本轮改动的路径无关；本轮未在改动前的代码上复跑对照。
 - 曾启动 Desktop `src/main/remote-agent` 整目录用例，按用户要求中止，不计入结果。未用真实账号、未与新版 Desktop 联调。
+
+## 第五轮移植（2026-12-02，A 批）
+
+上游对照为本地 `upstream` 的指定提交，稳定版参照 `v0.1.153`。本轮只移植 CLI 分享宿主和相关共享包的五项修复。
+
+| 上游提交 | 落点 | 结论 |
+| --- | --- | --- |
+| `222de29d17` | `device-link/src/{client,transportBacklog}.ts`、`cindy-host/src/runtime/index.ts` | `0538a3cbe4`。保留无已知期限的回包，队列停滞的处理只作用于该 peer；CLI 不在离线时尝试补发，失败不续期。 |
+| `b64ff801e8` | `remote-agent-host/src/host/runHost.ts`、`cindy-host/src/{share-manager,runtime/index}.ts` | `556db2b450`。暂停和删除撤回准入、清掉旧回包；暂停保留历史。删除失败保留清理索引和成员代次门禁，清理成功后才能重新开放。 |
+| `37847ba798`、`31a92f722d` | `maker-core/src/agents/codex/`、`cindy-host/src/runtime/codex.ts` | `c8cad2d886`。stdio 超时后可重试原进程，错误说明缺少退出确认；CLI 在确认前保留同一 guest 实例。 |
+| `117ab32272`（短缓存部分） | `cindy-host/src/share-quota.ts` | `b214e94496`。`unavailable` 只缓存 3 秒；成功缓存、在途合并和权限复核继续生效。 |
+| `994e9d540b`（借鉴名单限流） | `cindy-host/src/{share-manager,runtime/index}.ts` | `f981433075`。同一运行账号的名单刷新共享 429 冷却，支持两种 `Retry-After` 格式，范围 5 秒至 5 分钟，缺少有效头时 30 秒。旧名单仍在原期限后拒绝访问，写请求不自动重放。 |
+
+协议没有新增 op、字段或能力位。旧端与新版 Desktop 沿用原有帧、ACK、撤销原因和 `insights:v1`。
+故障范围分别是停滞的 peer、被撤销的分享成员、原 guest 进程、供应商额度缓存和当前账号的名单请求。
+假 relay 覆盖了邻居在途请求及另一成员在清理期间的访问；自建中转转发格式不变，真实互通未验证。
+
+验证（Windows，Vitest 单 worker）：
+
+- 先红后绿：`client.test.ts` 两例曾丢掉分片回包，修复后全文件 349 通过；`runtime.integration.test.ts` 七例分别复现离线尝试及续期、暂停未关闭链路、删除吞掉 `EBUSY`、两种 Codex guest 关闭不重试，以及两种 `Retry-After` 下旧名单未按期失效，最后定向合跑 7 通过、31 未选中。暂停、删除恢复及邻居用例用假控制端和临时目录。
+- `stdioTransport.test.ts` 超时后未重新发信号，修复后全文件 26 通过。`share-quota.test.ts` 两例从旧失败值转为可用，文件合计 10 通过、2 个已知 Windows 偏好文件重读失败。`share-manager.test.ts` 12 通过。
+- `tsc --noEmit -p tsconfig.json`：`packages/device-link`、`packages/remote-agent-host`、`packages/maker-core`、`apps/cindy-host`、`apps/cindy-cli` 均通过。
+- `cindy-host` 的 `auth/service`、`cli`、`share-manager`、`share-quota`、`storage/index` 五个单测文件合计 81 通过、4 跳过、2 失败；失败即上述额度偏好重读。未跑含本地服务或真实运行时的整套集成用例，已知的 `runtime.integration.test.ts` 两项未复跑。
+- `cindy-cli` 的 `App.test.tsx` 14 通过、4 失败，记录基线为 3 失败。本次失败涉及焦点转义、Markdown 工具行符号、终端背景探测及粘贴图片路径；焦点转义单跑仍失败。该应用源码无本轮改动，未在起点提交上复跑，不能仅凭现有记录认定多出的一项是本轮回归。
+- Device Link 既有大测试文件完整运行 19.71s；CLI 运行回归最终定向运行 5.80s，其中 5.42s 为模块装载、115ms 为用例执行。未验证真实 Codex 子进程、真实账号与服务端 429、Desktop 双端和自建中转；未部署。
+
+按范围排除 `4bb4d9513a`／`24278c9ecb`（共享 socket 调度）、`7c48fd129a`（用量计量）、
+`eb6e2dfc2e`（历史保留策略），以及上述提交中仅供官方 `apps/host`、Desktop 或供应商组的接线。
