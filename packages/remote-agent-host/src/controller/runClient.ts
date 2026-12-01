@@ -13,7 +13,9 @@ import { promisify } from 'node:util';
 import { gzip } from 'node:zlib';
 
 import {
+  DeviceLinkError,
   REMOTE_AGENT_CHANNEL,
+  REMOTE_AGENT_INVOKE_TIMEOUT_MS,
   REMOTE_AGENT_MAX_INLINE_PAYLOAD_CHARS,
   REMOTE_AGENT_MAX_PAYLOAD_BYTES,
   REMOTE_AGENT_MAX_UPLOAD_CHUNKS,
@@ -97,6 +99,30 @@ const MAX_REPLY_DELIVER_ATTEMPTS = 30;
 const MAX_PUSH_DELIVER_ATTEMPTS = 30;
 /** Pollers are already shared per executor/transport; never coordinate unrelated peers. */
 const deliveryGates = new WeakMap<RemoteAgentPoller, RemoteAgentDeliveryGate>();
+
+function isInvokeResultTimeout(error: unknown): error is Error {
+  if (!(error instanceof Error) || error.name === 'AbortError') return false;
+  const transport = error instanceof DeviceLinkError ? error : error.cause;
+  if (transport instanceof DeviceLinkError && transport.inFlight === false) return false;
+  const code = (error as { code?: unknown }).code;
+  return code === 'INVOKE_TIMEOUT'
+    || ((code === undefined || code === 'IPC_ERROR')
+      && /^(?:\[REMOTE_AGENT_TIMEOUT\] )?\[INVOKE_TIMEOUT\]/.test(error.message));
+}
+
+async function waitForStreamResult(result: Promise<unknown>, timeout: Error, signal?: AbortSignal): Promise<unknown> {
+  let stopWaiting!: () => void;
+  const deadline = new Promise<never>((_, reject) => { stopWaiting = () => reject(timeout); });
+  const timer = setTimeout(stopWaiting, REMOTE_AGENT_INVOKE_TIMEOUT_MS);
+  if (signal?.aborted) stopWaiting();
+  else signal?.addEventListener('abort', stopWaiting, { once: true });
+  try {
+    return await Promise.race([result, deadline]);
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', stopWaiting);
+  }
+}
 
 export class RemoteAgentRemoteError extends Error {
   constructor(readonly info: RemoteAgentErrorInfo, readonly phase?: 'start') {
@@ -331,12 +357,18 @@ export class RemoteAgentRunClient implements PolledRun {
       // Stop can overtake gzip or a chunk acknowledgement, including the final
       // await before dispatch. Never deliver that old send after Stop.
       requireActive();
-      await this.invoke([{ op: 'call', runId: this.runId, callId, method, payload }], { beforeDispatch: requireActive });
-    } catch (error) {
+      try {
+        await this.invoke([{ op: 'call', runId: this.runId, callId, method, payload }], { beforeDispatch: requireActive });
+      } catch (error) {
+        if (!isInvokeResultTimeout(error)) throw error;
+        // Reconcile only the dispatched call. An upload timeout belongs to
+        // preparation and cannot produce this call's result.
+        return await waitForStreamResult(result, error, signal);
+      }
+      return await result;
+    } finally {
       this.pendingCalls.delete(callId);
-      throw error;
     }
-    return result;
   }
 
   /**
@@ -567,11 +599,14 @@ export function remoteAgentLinkError(error: { code?: string; message?: string } 
       : 'remote agent request failed';
   if (code === 'CHANNEL_NOT_ALLOWED') {
     return Object.assign(
-      new Error("[REMOTE_AGENT_PEER_TOO_OLD] Cindy on the other computer is too old to run agents for this computer."),
+      new Error("[REMOTE_AGENT_PEER_TOO_OLD] Cindy on the other computer is too old to run agents for this computer.", { cause: error }),
       { code: 'REMOTE_AGENT_PEER_TOO_OLD' },
     );
   }
-  const wrapped = new Error(/^\[REMOTE_[A-Z_]+\]/.test(message) ? message : `[REMOTE_AGENT_UNAVAILABLE] ${message}`);
+  const wrapped = new Error(
+    /^\[REMOTE_[A-Z_]+\]/.test(message) ? message : `[REMOTE_AGENT_UNAVAILABLE] ${message}`,
+    { cause: error },
+  );
   return typeof code === 'string' ? Object.assign(wrapped, { code }) : wrapped;
 }
 

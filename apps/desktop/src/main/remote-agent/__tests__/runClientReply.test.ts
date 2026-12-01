@@ -4,7 +4,7 @@
  */
 import { randomBytes, randomUUID } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
-import { parseRemoteAgentRequest, type RemoteAgentPayload } from '@cindy/device-link';
+import { DeviceLinkError, parseRemoteAgentRequest, REMOTE_AGENT_INVOKE_TIMEOUT_MS, type RemoteAgentPayload } from '@cindy/device-link';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { createDeviceUnresponsiveError } from '../../device-link/responsivenessTracker';
@@ -19,6 +19,53 @@ afterEach(() => vi.useRealTimers());
 // chunk-count ceiling. The link below models 16 KiB/s + 1s RTT without waiting;
 // gzip, request parsing and complete payload reconstruction remain real.
 describe('RemoteAgentRunClient slow payload delivery', () => {
+  // Unit, upstream 402091b0c1: existing send tests ACK every call. Drop only
+  // the invoke receipt and check the actual send result and dispatch count.
+  it.each(['early', 'late', 'missing', 'unsent', 'cancelled'] as const)(
+    'settles the original send when the receipt is lost (%s)', async scenario => {
+      vi.useFakeTimers();
+      const callId = randomUUID();
+      const timeout = Object.assign(new DeviceLinkError('INVOKE_TIMEOUT', 'missing receipt'), {
+        inFlight: scenario !== 'unsent',
+      });
+      const abort = new AbortController();
+      const emit = (id: string) => client.onData(Buffer.from(`${JSON.stringify({
+        t: 'result', callId: id, ok: true, value: 'accepted',
+      })}\n`), false);
+      const transport = vi.fn(async () => {
+        if (scenario === 'early') emit(callId);
+        throw timeout;
+      });
+      const client = new RemoteAgentRunClient(randomUUID(), {
+        invoke: remoteAgentInvoker('host', transport), unregister() {},
+      } as unknown as RemoteAgentPoller, {
+        onEvent() {}, onState() {}, onWs() {}, onClosed() {},
+        onRequest: async () => ({ type: 'callback', value: null }),
+      }, randomUUID);
+      const outcome = client.callWithId(callId, 'send', ['hello'], abort.signal).catch(error => error);
+      await vi.advanceTimersByTimeAsync(0);
+      if (scenario === 'missing' || scenario === 'cancelled') expect(client.hasPendingWork).toBe(true);
+      if (scenario === 'late') emit(callId);
+      if (scenario === 'cancelled') {
+        abort.abort();
+        await vi.advanceTimersByTimeAsync(0);
+      }
+      if (scenario === 'missing') {
+        emit(randomUUID());
+        await vi.advanceTimersByTimeAsync(REMOTE_AGENT_INVOKE_TIMEOUT_MS);
+      }
+      if (scenario === 'early' || scenario === 'late') expect(await outcome).toBe('accepted');
+      else {
+        expect(vi.getTimerCount()).toBe(0);
+        expect(await outcome).toMatchObject({ code: 'INVOKE_TIMEOUT' });
+        expect((await outcome as Error).cause).toBe(timeout);
+      }
+      expect(transport).toHaveBeenCalledOnce();
+      expect(client.hasPendingWork).toBe(false);
+      client.abandon('fixture-complete');
+    },
+  );
+
   // Unit: preparation guards did not cover time in Device Link admission. Stop
   // could overtake that queue and the old send would start afterwards. Exercise
   // the real run client + production invoker, delaying only the wire boundary.
