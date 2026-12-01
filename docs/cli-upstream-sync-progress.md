@@ -269,3 +269,18 @@ B 批沿用本地 `upstream` 提交和稳定版 `v0.1.153` 对照，在 `feature
 未验证真实终端的 Light / Dark 目检、真实 Claude 进程、旧宿主与官方新版 Desktop 的实机互通、自建中转实机互通或完整 CI。
 按用户范围排除 `/fork`、附件失败找回、`/quota`、目录离线来源和后台调度、`4bb4d9513a` / `24278c9ecb`、`7c48fd129a`、
 `eb6e2dfc2e`、智能路由、官方 `apps/host` 与 Desktop renderer。未联网、启动应用或服务、修改运行实例、部署或推送。
+
+### B 批审核（2026-12-02）
+
+主 Agent 逐个提交对照官方 diff 审核，10 项均与官方语义一致，未发现需要返工的问题。要点：
+
+- 改到 Desktop 共用控制端的部分：`b48a8cd052`、`be25afcf19` 的新行为都受 `trackInputDelivery` 开关保护，只有 CLI
+  （`apps/cindy-cli/src/session.ts`）打开；`00f3aabb31`、`e5ac704eb4` 的非开关改动与官方 `0ad02bfec4`、`a3bf522c53`、
+  `f9bbbe8962` 做法一致（官方同样直接在 handle 上增删可选方法）。
+- `b5eb960473` 的 `ACCESS_REVOKED` 宽限只给带 `recoverAuthorization` 的任务；`startRemote.ts` 对每个远程任务都设置它，实际与官方等价。
+- `8d0faf687f` 没有官方的 `pathAccess`，但本分支一次性批准按 `oneShotAction === action` 对象身份匹配，比官方更严，不会把读批准用到写。
+- `25b6fd5200` 省掉的 `stopRetiringQueries` 在官方是提前 `return` 之后的不可达分支；本分支没有 bash 续跑，`clearPendingBashContinuations` 不适用。
+  **已知影响**：官方同提交在 Desktop `agent-input-coordinator` 把 `discardedSteerMessageUuids` 退回暂停队列，本分支未移植该 Desktop 部分。
+  CLI 客户端与官方新版 Desktop 受邀者都会处理退回；但用本分支自建的 Desktop 跑本地任务时，Stop 后未消费的插话不再执行，也不会退回队列。
+- `9a367e81eb` 只在新到的业务分片上记录对端进度，未排除直连信令推送；信令推送不走分片路径，影响可忽略。
+- `App.test.tsx` 单独复跑为 3 失败（焦点上报 1、渲染 2），与第二轮记录一致；B 批合跑多出的「终端背景探测」单跑通过，属时序偶发。
