@@ -478,6 +478,30 @@ afterEach(async () => {
 });
 
 describe('ClaudeCodeAgent abort stops background wake tasks', () => {
+  // Unit, upstream 6972f9d369: the harness eagerly drains SDK input. Neither
+  // a turn without a steer nor an already closed input queue covers this race.
+  it.each(['foreground', 'after-result'] as const)('closes the Query before a buffered steer can run (%s)', async stage => {
+    const { handle, stream, events, fakeQuery } = await startSessionWithStream();
+    await handle.send({ type: 'user', content: 'start' });
+    const messageUuid = 'a345d2f2-b565-46dc-ab93-cc7eed50bb91';
+    await handle.steer({ type: 'user', content: 'buffered' }, { messageUuid });
+    if (stage === 'after-result') {
+      stream.emit(turnResult('finished'));
+      await waitFor(() => events.some(event => event.type === 'done'), 'first turn ends');
+    }
+    await handle.abort();
+    await handle.abort();
+    stream.end();
+    expect(fakeQuery.interrupt).not.toHaveBeenCalled();
+    expect(fakeQuery.close).toHaveBeenCalledOnce();
+    const receipts = () => events.filter(event => (event.data as { discardedSteerMessageUuids?: string[] })?.discardedSteerMessageUuids);
+    await waitFor(() => receipts().length > 0, 'discarded steer receipt');
+    expect(receipts())
+      .toEqual([expect.objectContaining({ type: stage === 'foreground' ? 'done' : 'status',
+        data: expect.objectContaining({ discardedSteerMessageUuids: [messageUuid] }) })]);
+    await handle.close();
+  });
+
   it('graceful stop cancels a Session send while Claude is still converting attachments', async () => {
     const { handle, stream, fakeQuery } = await startSessionWithStream();
     const session = wrapInSession(handle);

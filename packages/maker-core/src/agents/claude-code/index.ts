@@ -4698,6 +4698,15 @@ export class ClaudeCodeAgent extends BaseAgent {
     }
 
     const canceledBridgeQueries = new WeakSet<Query>();
+    // The SDK can drain our input queue before Claude consumes the buffered steer.
+    let lastSteerTurnGeneration: number | null = null;
+    let unconsumedSteeredMessageUuids: string[] = [];
+    const clearSteeredInput = (): string[] => {
+      lastSteerTurnGeneration = null;
+      const discarded = unconsumedSteeredMessageUuids;
+      unconsumedSteeredMessageUuids = [];
+      return discarded;
+    };
     // RemoteQuery.close() is asynchronous. User Stop records the in-flight
     // close promise here so an immediate send/rewind can wait for the remote
     // session to become dead before creating its replacement Query.
@@ -5087,12 +5096,13 @@ export class ClaudeCodeAgent extends BaseAgent {
     const emitCancelledContinuationBoundary = (
       claim: ContinuationClaim,
       reason: string,
+      doneData?: Record<string, unknown>,
     ): void => {
       log.info('emitting terminal boundary for cancelled turn continuation', {
         reason,
         continuationId: claim.id,
       });
-      if (emitTurnBoundary('turn_continuation_cancelled', undefined, true)) {
+      if (emitTurnBoundary('turn_continuation_cancelled', doneData, true)) {
         // 这一代的终态已经出去了 —— accept 阶段的 send 醒来后不要再补一个。
         stopTerminalEmittedGeneration = turnState.generation;
         // Install the cancelled-tail fence at the same enqueue boundary as
@@ -5517,6 +5527,7 @@ export class ClaudeCodeAgent extends BaseAgent {
         }
       }
       turnInFlight = false;
+      if (lastSteerTurnGeneration !== null && turnState.generation > lastSteerTurnGeneration) clearSteeredInput();
       clearUpstreamResponseIdle();
       // 本轮已经是静默 /compact。瞬时失败由 onCompactCanceled 打开重试，等下一轮用户
       // turn 结束再压；这里立刻再注入会把 401/过载打成紧循环。
@@ -5592,6 +5603,7 @@ export class ClaudeCodeAgent extends BaseAgent {
       // provider tail. This also covers rewind / invalid-resume rebuilds, so a
       // later send must not create a redundant intermediate Query.
       continuationCancellationRequiresQueryRebuild = false;
+      clearSteeredInput();
       discardActiveContinuation('query_replaced');
       // q 换代 = 旧 CLI 子进程已死,其后台任务全部随之终止 —— 清表防 stale 条目
       // 让下次 abort 对不存在的任务空发 stopTask。
@@ -5741,6 +5753,8 @@ export class ClaudeCodeAgent extends BaseAgent {
                 sdkSessionId,
               });
               beginNewTurn(mutableFastMode ? 'priority' : 'standard');
+              // Only a new top-level provider turn confirms consumption of buffered steers.
+              if (lastSteerTurnGeneration !== null && turnState.generation > lastSteerTurnGeneration) clearSteeredInput();
               resetToolLoopGuards();
               turnInFlight = true;
             }
@@ -6763,6 +6777,7 @@ export class ClaudeCodeAgent extends BaseAgent {
         // 兜底重置 currentTurn —— 上一 turn 异常 / abort 时 endTurn 可能没跑,
         // 防止 currentTurn 残留累加到下一 turn (lastApi / contextWindow / cost 跨 turn 保留)
         beginNewTurn(mutableFastMode ? 'priority' : 'standard');
+        if (lastSteerTurnGeneration !== null && turnState.generation > lastSteerTurnGeneration) clearSteeredInput();
         resetToolLoopGuards();
         // 标记 turn 进入 in-flight 态 (translator.onTurnEnd 在 result 事件回调时清);
         // rewind preview/commit 守卫读 isTurnRunning() 决定能否操作。
@@ -6947,6 +6962,8 @@ export class ClaudeCodeAgent extends BaseAgent {
           // received it.
           throw new Error('No active Claude turn to steer: input queue is closed');
         }
+        lastSteerTurnGeneration = turnState.generation;
+        if (sendOpts?.messageUuid) unconsumedSteeredMessageUuids.push(sendOpts.messageUuid);
         const awaitingClaim = activeContinuationClaim();
         if (awaitingClaim?.state === 'awaiting') {
           // This input belongs to the already claimed next segment, not another
@@ -7042,6 +7059,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           restoreBridgeAutoCompactSnapshot('bridge_aborted');
           autoCompactController?.onCompactCanceled('bridge_aborted');
           const suppressedDoneData = takeBridgeSuppressedDoneData();
+          const discardedSteerMessageUuids = clearSteeredInput();
           clearBridgeState();
           inputQueue.clear();
           try {
@@ -7068,7 +7086,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           preserveBridgeRetryTarget(abortedBridgeKind, abortedRewindResumeAt);
           emitTurnBoundary(
             'bridge_aborted',
-            suppressedDoneData,
+            discardedSteerMessageUuids.length ? { ...suppressedDoneData, discardedSteerMessageUuids } : suppressedDoneData,
             cancelledContinuation !== null,
           );
           return;
@@ -7105,6 +7123,37 @@ export class ClaudeCodeAgent extends BaseAgent {
         // (同一控制通道按序处理)。interrupt 用 5s 超时防止 SDK retry backoff 死等；
         // 超时或失败时关 query 让下次 send 走 lazy rebuild。
         const stopRequests = stopRunningWakeBackgroundTasks('user_stop');
+        if (lastSteerTurnGeneration !== null) {
+          // Interrupting first lets the old process advance into its buffered input.
+          void settleWakeStopRequests(stopRequests);
+          const cancelledQuery = q;
+          const cancelledContinuation = cancelActiveContinuation('user_stop');
+          const discardedSteerMessageUuids = clearSteeredInput();
+          const doneData = discardedSteerMessageUuids.length ? { discardedSteerMessageUuids } : undefined;
+          canceledBridgeQueries.add(cancelledQuery);
+          continuationCancellationGeneration = turnState.generation;
+          continuationCancellationRequiresQueryRebuild = true;
+          if (cancelledContinuation) {
+            retireContinuationTasks(cancelledContinuation);
+            emitCancelledContinuationBoundary(cancelledContinuation, 'user_stop', doneData);
+          } else if (foregroundWasInFlight && !sendInAcceptPhase) {
+            emitTurnBoundary('user_stop_steered_query', doneData);
+          } else if (doneData) {
+            eventQueue.push({
+              type: 'status',
+              data: { status: 'Done', ...usageTracker.snapshot(), isRunning: false, ...doneData },
+              source: 'claude-code',
+            });
+          }
+          inputQueue.clear();
+          inputQueue.end();
+          recordCanceledQueryClose(cancelledQuery, 'user_stop steered cancellation');
+          runningBackgroundTasks.clear();
+          terminalBackgroundTaskIds.clear();
+          if (!sendInAcceptPhase) turnInFlight = false;
+          turnState.interruptRequested = false;
+          return;
+        }
         const ABORT_INTERRUPT_TIMEOUT_MS = 5_000;
         try {
           await Promise.race([

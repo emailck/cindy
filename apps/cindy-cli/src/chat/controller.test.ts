@@ -35,7 +35,7 @@ function fakeHandle(onSend?: (push: (event: AgentEvent) => void) => void) {
   const handle = {
     id: 'native-1', agentKind: 'claude-code', model: 'm',
     send: vi.fn(async () => { onSend?.(push); }),
-    steer: vi.fn(async (_message: unknown) => {}), abort: vi.fn(async () => {}), close: vi.fn(async () => { ended = true; wake?.(); }),
+    steer: vi.fn(async (_message: unknown, _options?: Parameters<AgentSessionHandle['steer']>[1]) => {}), abort: vi.fn(async () => {}), close: vi.fn(async () => { ended = true; wake?.(); }),
     events: () => ({ async *[Symbol.asyncIterator]() {
       for (;;) {
         if (queue.length) { yield queue.shift()!; continue; }
@@ -357,7 +357,7 @@ describe('ChatController', () => {
     expect(session.handle.send).toHaveBeenLastCalledWith({ type: 'user', content: 'third' });
 
     expect(await controller.steer('look at README first')).toBe('steered');
-    expect(session.handle.steer).toHaveBeenCalledWith({ type: 'user', content: 'look at README first' });
+    expect(session.handle.steer).toHaveBeenCalledWith({ type: 'user', content: 'look at README first' }, expect.objectContaining({ messageUuid: expect.any(String) }));
     expect(controller.getSnapshot().lines.at(-1)).toMatchObject({ kind: 'user', text: 'look at README first', steer: true });
 
     await controller.submit('later');
@@ -411,6 +411,27 @@ describe('ChatController', () => {
     session.push({ type: 'done', data: {} });
     await controller.waitForTurn();
     expect(controller.getSnapshot().lines).toContainEqual(expect.objectContaining({ kind: 'assistant', text: 'original reply' }));
+    expect(session.handle.send).toHaveBeenCalledOnce();
+  });
+
+  // Unit, upstream 6972f9d369: Stop formerly assumed the provider took all
+  // steers. Check the host-confirmed message only, with duplicate and old-host receipts.
+  it.each(['done', 'status', 'old host'] as const)('returns a buffered steer only with a Stop receipt (%s)', async scenario => {
+    const session = fakeHandle();
+    const { controller } = setup([model('vps', 'claude-a')], [session]);
+    await controller.init();
+    await controller.submit('first');
+    await controller.steer('consumed');
+    await controller.steer('buffered');
+    const messageUuid = session.handle.steer.mock.lastCall?.[1]?.messageUuid;
+    expect(messageUuid).toBeTruthy();
+    controller.interrupt();
+    const data = scenario === 'old host' ? {} : { discardedSteerMessageUuids: ['unknown-id', messageUuid] };
+    session.push({ type: scenario === 'status' ? 'status' : 'done', data });
+    session.push({ type: 'status', data });
+    await flush();
+    expect(controller.getSnapshot().queue).toEqual(scenario === 'old host' ? [] : [expect.objectContaining({ id: messageUuid, text: 'buffered' })]);
+    if (scenario !== 'old host') expect(controller.getSnapshot().queuePaused).toBe(true);
     expect(session.handle.send).toHaveBeenCalledOnce();
   });
 

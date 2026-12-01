@@ -2063,6 +2063,13 @@ handler 无 sender 依赖；不加入共享任务访客白名单，不进入自�
 
 ## 远程 Agent：Agent 在另一台电脑运行
 
+Claude Stop 可在现有 `done` 或非终态 `status` 的 `data` 中附带可选
+`discardedSteerMessageUuids: string[]`，格式与官方 Desktop 一致。每项对应此前
+`steer` 的既有 `options.messageUuid`；仅在宿主停止持有缓冲插话的旧 Query 时报告。
+CLI 仅将本次 Stop 中匹配的输入退回本机暂停队列，每个 ID 结算一次。旧宿主缺字段、
+旧控制端忽略字段时都不推断或重发；新版 Desktop 可按同一字段恢复对应插话。
+不新增 op、能力位或 relay 帧，官方与自建中转仍透传既有事件流。
+
 Cindy 托管 Skill（2026-11-03）：内置 Skill 与插件带的 Skill 以任务所在电脑为准，用远程供应商与本机体验一致。
 `open.personal` 追加可选数组 `managedSkills: [{ command, dir }]`：任务所在电脑按本机任务同一来源列出托管 Skill，
 用本机停用偏好与伙伴授权过滤（`resolveAllowedManagedSkills`），本机停用的个人 Skill 也不再同步。文件随

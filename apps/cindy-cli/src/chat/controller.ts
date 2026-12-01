@@ -337,6 +337,8 @@ export class ChatController {
   /** `!command` outputs not sent yet, and the one running. */
   private localContext: string[] = [];
   private editingQueued: QueuedMessage | null = null;
+  private readonly steers = new Map<string, QueuedMessage>();
+  private readonly stoppingSteers = new Map<string, QueuedMessage>();
   private localAbort: AbortController | null = null;
   /** `@` completion: project paths, loaded on first use. */
   private files: string[] | null = null;
@@ -493,16 +495,22 @@ export class ChatController {
     if (this.snapshot.phase !== 'running' || !handle) { await this.send(message); return 'sent'; }
     const taskId = this.sessionId;
     const input = this.captureContext(message);
+    this.steers.set(input.id, input);
     try {
-      await handle.steer(this.userMessage(input));
+      await handle.steer(this.userMessage(input), { messageUuid: input.id });
       if (this.sessionId !== taskId || this.snapshot.exited) return 'none';
+      if (this.snapshot.queue.some(item => item.id === input.id)) return 'queued';
       this.commitLive();
       this.push({ kind: 'user', text: message.display ?? message.text, steer: true });
       this.rememberInput(message.text);
       return 'steered';
     } catch (error) {
       if (this.sessionId !== taskId || this.snapshot.exited) return 'none';
-      this.retainInput(input, definitelyUnsent(error));
+      this.steers.delete(input.id);
+      if (this.snapshot.queue.some(item => item.id === input.id)) return 'queued';
+      const unsent = definitelyUnsent(error);
+      if (unsent) this.stoppingSteers.delete(input.id);
+      this.retainInput(input, unsent);
       return 'queued';
     }
   }
@@ -556,6 +564,7 @@ export class ChatController {
     const handle = await this.ensureHandle(model);
     if (this.sessionId !== taskId || this.snapshot.exited) return;
     if (!handle) { this.retainInput(input, true); return; }
+    this.steers.clear();
     // A new request: the last turn counts toward the average, its own speed is no longer "this turn".
     this.foldSpeed();
     const usage = this.snapshot.usage;
@@ -779,6 +788,20 @@ export class ChatController {
     const data = (event.data && typeof event.data === 'object' ? event.data : {}) as Record<string, unknown>;
     const parent = event.agentMeta && typeof (event.agentMeta as { parentUuid?: unknown }).parentUuid === 'string'
       ? (event.agentMeta as { parentUuid: string }).parentUuid : null;
+    if (!parent && (event.type === 'done' || event.type === 'status') && Array.isArray(data.discardedSteerMessageUuids)) {
+      const returned: QueuedMessage[] = [];
+      for (const id of data.discardedSteerMessageUuids) {
+        if (typeof id !== 'string') continue;
+        const input = this.stoppingSteers.get(id);
+        if (!input) continue;
+        this.stoppingSteers.delete(id);
+        returned.push(input);
+      }
+      if (returned.length) {
+        const ids = new Set(returned.map(input => input.id));
+        this.update({ queue: [...returned, ...this.snapshot.queue.filter(input => !ids.has(input.id))], queuePaused: true });
+      }
+    }
     switch (event.type) {
       case 'text': {
         if (parent) return; // a sub-Agent's text: its result comes back to the call that started it
@@ -1014,6 +1037,9 @@ export class ChatController {
 
   interrupt(): void {
     if (this.snapshot.phase !== 'running' || !this.handle) return;
+    this.stoppingSteers.clear();
+    for (const [id, input] of this.steers) this.stoppingSteers.set(id, input);
+    this.steers.clear();
     void this.handle.abort().catch(() => undefined);
     this.commitLive();
     // Calls still waiting for a result will not get one: mark them, then where the turn stopped.
@@ -1450,6 +1476,8 @@ export class ChatController {
     // `!command` output belongs to the task it was meant for.
     this.localContext = [];
     this.editingQueued = null;
+    this.steers.clear();
+    this.stoppingSteers.clear();
     this.workMs = 0;
     this.turns = 0;
     this.update({ live: '', liveCont: false, liveCode: false, phase: 'idle', thinking: false, turnStartedAt: null, usage: null,
