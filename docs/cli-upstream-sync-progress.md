@@ -284,3 +284,36 @@ B 批沿用本地 `upstream` 提交和稳定版 `v0.1.153` 对照，在 `feature
   CLI 客户端与官方新版 Desktop 受邀者都会处理退回；但用本分支自建的 Desktop 跑本地任务时，Stop 后未消费的插话不再执行，也不会退回队列。
 - `9a367e81eb` 只在新到的业务分片上记录对端进度，未排除直连信令推送；信令推送不走分片路径，影响可忽略。
 - `App.test.tsx` 单独复跑为 3 失败（焦点上报 1、渲染 2），与第二轮记录一致；B 批合跑多出的「终端背景探测」单跑通过，属时序偶发。
+
+## 第五轮移植（2026-12-02，C 批）
+
+本批仅移植本地官方提交 `7c48fd129a` 中的两段分享计量修复，沿用 CLI 宿主与共享账本。
+
+| 官方提交 | 落点 | 结论 / 本分支提交 |
+| --- | --- | --- |
+| `7c48fd129a`（Codex） | `maker-core` 的 Codex 适配器与用量 tracker；`remote-agent-host` 的事件泵 | `c9382eb7a1`：按原生线程与执行代次核对累计量，首帧只记 `last`。缺帧差额和迟到回执只补累计计量；乱序和重放不重复记，差额不参与逐请求定价，也不改变前台上下文或轮次。 |
+| `7c48fd129a`（Claude） | `maker-core` 的 Claude translator、事件循环与用量 tracker | `8d995897c5`：同一子请求的流式与完整回执合并；SDK 未给正式结果时用既有 `done` 字段结算。主任务上下文不被子请求覆盖，保留 `15dd9962fa` 的 `[1m]` 抵扣。 |
+
+协议沿用 `status` / `done`、已有请求累计回执和 `insights:v1`。Codex 迟到回执由宿主本地消费，
+不进入远程事件流。无新增 op、字段、能力位或中转改动；旧端与官方新版 Desktop 无需新解析逻辑，
+实机互通未验证。故障范围为原生线程或当前 Claude 任务的计量，不重试、不重连、不改变其他任务。
+
+验证（Windows，Vitest 单 worker）：
+
+- `guestHost.test.ts`：假原生通知经真实适配器、`createRemoteAgentHost()` 和临时账本。有缺帧／乱序／重放、
+  恢复基线／迟到回执两条 Codex 回归，以及完整回复、流式加完整回复、SDK `[1m]` 别名三条 Claude 回归。
+  两部分分别 2 红和 3 红；最终 5 通过、41 未选中，串行复跑 Vitest 4.75 秒，其中用例执行 666 毫秒。
+- `maker-core` 定向验证：Codex `index.test.ts` 的 `usage|token speed` 14 通过；
+  Claude `translator-subagent-model.test.ts` 39 通过，`forward-loop-crash-teardown.test.ts` 3 通过。
+  共享宿主 `guestUsage.test.ts` 10 通过，含原有 `[1m]` 用例。
+- `tsc --noEmit -p tsconfig.json`：`maker-core`、`remote-agent-host`、`cindy-host`、`cindy-cli` 均通过。
+- 宿主单测排除 `runtime.integration.test.ts`：82 通过、4 跳过、2 个已知 `share-quota.test.ts` Windows 偏好重读失败。
+  `runtime.integration.test.ts` 含本地监听和原生进程用例，记录中的 2 个既有失败未复跑。
+- CLI 单测排除 `remote.integration.test.ts` 与 `proxy.test.ts`：105 通过、2 跳过、4 失败，均在 `App.test.tsx`；
+  该文件单跑 14 通过、4 失败。焦点转义、Markdown 工具行符号、粘贴图片路径三项与已知失败一致；
+  背景探测在测试进程继承 `TERM=dumb` 时直接退出，单独给该进程设 `TERM=xterm-256color` 后定向复跑通过。
+- 计量验证覆盖了本地请求分段、缓存 token、推理输出和主任务上下文。未验证真实上游缓存命中率、模型输出与响应延时，
+  未运行含真实进程或监听端口的集成、Desktop 整套测试、e2e 和完整 CI。
+
+范围外：不移植同一官方提交中的 Pi、ACP、官方 `apps/host`、Desktop 专用计量或 Codex 其它独立结算路径，
+也不移植网关拆段和请求 ID 复用（`e627ad3d99`、`0e04903796`、`6e64d756c1`）；两项指定修复均落地。
