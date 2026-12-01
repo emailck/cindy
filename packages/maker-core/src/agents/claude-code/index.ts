@@ -3312,6 +3312,7 @@ export class ClaudeCodeAgent extends BaseAgent {
       usageTracker.beginTurn();
       resetClaudeGenerationTiming(runtimeState.generation);
       runtimeState.activeUsageSegmentByParent.clear();
+      runtimeState.childUsageSegmentByRequest.clear();
       runtimeState.mainOpenRequest = null;
       runtimeState.activeUsagePriceVariantByParent.clear();
       runtimeState.pendingUsagePriceVariantByParent.clear();
@@ -4686,6 +4687,29 @@ export class ClaudeCodeAgent extends BaseAgent {
       bridgeSuppressedDoneData = { ...(data as Record<string, unknown>) };
     }
 
+    function syntheticDoneData(reason: string, doneData?: Record<string, unknown>): Record<string, unknown> {
+      const data = { ...doneData, reason };
+      if (doneData?.modelUsage !== undefined || doneData?.usageSegments !== undefined) return data;
+      const usageSegments = usageTracker.getTurnUsageSegments();
+      if (usageSegments.length === 0) return data;
+      const totals = usageTracker.getTurnUsage();
+      usageTracker.endTurn();
+      runtimeState.activeUsageSegmentByParent.clear();
+      runtimeState.childUsageSegmentByRequest.clear();
+      return {
+        ...data,
+        usage: {
+          input_tokens: totals.input,
+          output_tokens: totals.output,
+          cache_read_input_tokens: totals.cacheRead,
+          cache_creation_input_tokens: totals.cacheCreate,
+        },
+        requestUsage: usageTracker.getRequestMetering(),
+        usageSegments,
+        usageSegmentsComplete: usageSegments.every(segment => segment.complete === true),
+      };
+    }
+
     function emitTurnBoundary(
       reason: string,
       doneData?: Record<string, unknown>,
@@ -4698,7 +4722,7 @@ export class ClaudeCodeAgent extends BaseAgent {
       });
       const doneEvent: AgentEvent = {
         type: 'done',
-        data: { ...(doneData ?? {}), reason },
+        data: syntheticDoneData(reason, doneData),
         source: 'claude-code',
       };
       if (trackContinuationTerminal) {
@@ -5902,7 +5926,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           flushDeferredResumeFailure();
           log.debug('event loop done (stream_end)');
           if (closed) {
-            eventQueue.push({ type: 'done', data: { reason: 'stream_end' }, source: 'claude-code' });
+            eventQueue.push({ type: 'done', data: syntheticDoneData('stream_end'), source: 'claude-code' });
           } else if (pendingRewindTo || rewindTransitionQueries.has(currentQ) || canceledBridgeQueries.has(currentQ)) {
             // 非 closed 退出 = rewind/bridge cancel 期间旧 q 被 close, 不发 done (新 q 即将接管,
             // 或 bridge cancel 已由 abort/watchdog 直接推过 terminal 事件)。
@@ -5969,7 +5993,7 @@ export class ClaudeCodeAgent extends BaseAgent {
               },
               source: 'claude-code',
             });
-            eventQueue.push({ type: 'done', data: { reason: 'remote_daemon_closed' }, source: 'claude-code' });
+            eventQueue.push({ type: 'done', data: syntheticDoneData('remote_daemon_closed'), source: 'claude-code' });
             // 完整 close 副作用 — 跟 handle.close() 保持一致 (见 teardownDeadHandle 文档)。
             teardownDeadHandle('U2 fallback');
           }
@@ -6060,8 +6084,7 @@ export class ClaudeCodeAgent extends BaseAgent {
             if (turnWasInFlight) {
               // turn 中途崩 (没有 result 走 translator 收尾) → 补齐与 translator 失败
               // 序列同构的收尾 (error → status Done → done), renderer 的 running 态和
-              // main 的 turn 终止链路才能闭合。done 不带 usage 字段, 记账 sink 读不到
-              // 数不会双计 (与 U2 的 done data 同款语义)。
+              // main 的 turn 终止链路才能闭合。请求累计用量由同一账本基线去重。
               emitTurnBoundary('sdk_stream_crashed');
             }
             teardownDeadHandle('crash teardown');

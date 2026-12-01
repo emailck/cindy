@@ -197,6 +197,8 @@ export interface RuntimeState {
   streamRequestIdByParent: Map<string, string>;
   /** Per-parent active provider request used to merge message_start + message_delta usage. */
   activeUsageSegmentByParent: Map<string, string>;
+  /** Per-turn child request identity, shared by stream events and complete assistant envelopes. */
+  childUsageSegmentByRequest: Map<string, string>;
   /**
    * 主流当前 provider 请求：main message_start 打开；main message_stop、下一次
    * main message_start 或 result 收口。Claude Code 每个 content block 结束就先
@@ -238,6 +240,7 @@ export function newRuntimeState(): RuntimeState {
     streamStopTokenByKey: new Map(),
     streamRequestIdByParent: new Map(),
     activeUsageSegmentByParent: new Map(),
+    childUsageSegmentByRequest: new Map(),
     mainOpenRequest: null,
     activeUsagePriceVariantByParent: new Map(),
     pendingUsagePriceVariantByParent: new Map(),
@@ -246,6 +249,16 @@ export function newRuntimeState(): RuntimeState {
     generation: newClaudeGenerationState(),
     rateLimitRejectedResetAtMs: new Map(),
   };
+}
+
+function childUsageSegment(rt: RuntimeState, parent: string, requestId: string): string {
+  const key = `${parent}:${requestId}`;
+  let segment = rt.childUsageSegmentByRequest.get(key);
+  if (!segment) {
+    segment = `claude:${++rt.usageSegmentSeq}:${parent}`;
+    rt.childUsageSegmentByRequest.set(key, segment);
+  }
+  return segment;
 }
 
 const CLAUDE_MAIN_USAGE_PARENT = '__main__';
@@ -1413,7 +1426,7 @@ function recordRootEmittedText(ctx: TranslateContext, text: string, parentToolUs
 
 function handleAssistant(
   msg: {
-    message?: { content?: Array<Record<string, unknown>> };
+    message?: { content?: Array<Record<string, unknown>>; usage?: Record<string, number | undefined> };
     error?: string;
     parent_tool_use_id?: string | null;
   },
@@ -1504,6 +1517,31 @@ function handleAssistant(
   const assistantModel = typeof assistantMeta.model === 'string' && assistantMeta.model
     ? assistantMeta.model
     : undefined;
+  // Native child replies can arrive without the corresponding stream events.
+  // An identified request shares its segment with any partial usage already received.
+  const usage = msg.message?.usage;
+  if (parentToolUseId && assistantRequestId && usage) {
+    const inputTokens = usage.input_tokens ?? 0;
+    const outputTokens = usage.output_tokens ?? 0;
+    const cacheReadTokens = usage.cache_read_input_tokens ?? 0;
+    const cacheCreateTokens = usage.cache_creation_input_tokens ?? 0;
+    if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0) {
+      const activeSegment = ctx.rt.activeUsageSegmentByParent.get(parentStreamKey);
+      const segment = childUsageSegment(ctx.rt, parentToolUseId, assistantRequestId);
+      ctx.tracker.upsertApiCallUsage(segment, {
+        model: assistantModel ?? ctx.rt.streamModelByParentToolUseId.get(parentStreamKey) ?? ctx.getModel(),
+        priceVariant: (activeSegment === segment ? ctx.rt.activeUsagePriceVariantByParent.get(parentStreamKey) : undefined) ??
+          ctx.rt.pendingUsagePriceVariantByParent.get(parentStreamKey) ??
+          ctx.turn.nextRequestPriceVariant ?? (ctx.getFastMode?.() ? 'priority' : 'standard'),
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheCreateTokens,
+        complete: [usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens]
+          .every(value => typeof value === 'number'),
+      }, { updateContext: false });
+    }
+  }
   if (parentToolUseId && assistantModel) {
     ctx.rt.streamModelByParentToolUseId.set(parentToolUseId, assistantModel);
     const actualModel = ctx.rt.resolvedSubagentModelByParentToolUseId.get(parentToolUseId)
@@ -1855,7 +1893,9 @@ function handleStreamEvent(
       // 的 session.currentTurn{Input,Output,CacheRead,CacheCreate}Tokens += dX)
       const segmentId =
         ctx.rt.activeUsageSegmentByParent.get(parentStreamKey) ??
-        `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`;
+        (parentToolUseId && streamRequestId
+          ? childUsageSegment(ctx.rt, parentToolUseId, streamRequestId)
+          : `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`);
       ctx.rt.activeUsageSegmentByParent.set(parentStreamKey, segmentId);
       const priceVariant =
         ctx.rt.activeUsagePriceVariantByParent.get(parentStreamKey) ??
@@ -1878,7 +1918,7 @@ function handleStreamEvent(
         cacheReadTokens: dCacheRead,
         cacheCreateTokens: dCacheCreate,
         complete: hasCompleteUsageSnapshot,
-      });
+      }, { updateContext: !parentToolUseId });
       if (parentToolUseId) noteClaudeSubagent(ctx.rt.generation);
       else if (ctx.tracker.getTurnUsage().output > previousOutput) {
         // Upserts retain the largest output count. Input-only, duplicate, and
@@ -1925,7 +1965,9 @@ function handleStreamEvent(
     ctx.turn.apiCalls += 1;
     // 上一请求缺 message_stop(中断、重试)时，在新请求开段前补收口。
     if (!parentToolUseId) settleMainRequest(ctx);
-    const segmentId = `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`;
+    const segmentId = parentToolUseId && typeof eventRequestId === 'string' && eventRequestId
+      ? childUsageSegment(ctx.rt, parentToolUseId, eventRequestId)
+      : `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`;
     ctx.rt.activeUsageSegmentByParent.set(parentStreamKey, segmentId);
     if (!parentToolUseId) {
       ctx.rt.mainOpenRequest = {
@@ -1956,7 +1998,7 @@ function handleStreamEvent(
           cacheReadTokens: dCacheRead,
           cacheCreateTokens: dCacheCreate,
           complete: false,
-        });
+        }, { updateContext: !parentToolUseId });
       }
     }
 
@@ -2571,6 +2613,7 @@ function handleResult(
   // reset turn 累积 (tracker 内部已经在 endTurn 里 reset 了 currentTurn,这里只清非 usage 状态)
   resetTurnState(ctx.turn);
   ctx.rt.activeUsageSegmentByParent.clear();
+  ctx.rt.childUsageSegmentByRequest.clear();
   ctx.rt.mainRequestToolUseIds.clear();
   resetClaudeGenerationTiming(ctx.rt.generation);
   // turn 结束钩子 — agent 用来清 turnInFlight 标记 (rewind preview/commit 前置守卫读它)

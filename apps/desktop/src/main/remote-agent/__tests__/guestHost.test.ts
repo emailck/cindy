@@ -17,6 +17,7 @@ import path from 'node:path';
 
 import {
   AUTO_REVIEW_DELEGATED_CONTINUATION,
+  ClaudeCodeAgent,
   CodexAgent,
   MAIN_OWNED_SEND_CONTEXT,
   type AgentDeps,
@@ -40,6 +41,9 @@ const RUN_2 = '22222222-2222-4222-8222-222222222222';
 const CALL_1 = '33333333-3333-4333-8333-333333333333';
 const GUEST = 'guest-controller';
 const OWNER = 'owner-controller';
+
+const { mockClaudeQuery } = vi.hoisted(() => ({ mockClaudeQuery: vi.fn() }));
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({ query: mockClaudeQuery }));
 
 const b64 = (text: string) => Buffer.from(text, 'utf8').toString('base64');
 
@@ -200,7 +204,7 @@ function nativeUsageDeps(): AgentDeps {
   };
 }
 
-function nativeUsageHost(model: string, startNative: NonNullable<Parameters<typeof makeHost>[1]>['startNative']) {
+function nativeUsageHost(model: string, startNative: NonNullable<NonNullable<Parameters<typeof makeHost>[1]>['startNative']>) {
   const ledger = createProviderShareUsageStore(path.join(root, 'usage.json'));
   const tunnel = vi.spyOn(runTunnel, 'createRunTunnel').mockImplementation(async () => {
     const activity = new TunnelLinkActivity();
@@ -215,8 +219,13 @@ function nativeUsageHost(model: string, startNative: NonNullable<Parameters<type
     bindGuestProviderRoute: async () => ({ routeToken: 'fixture-only', modelIds: [model], release() {} }),
     recordGuestUsage: (controller, usage) => ledger.record('fixture-share', controller, usage),
   });
+  async function events() {
+    const poll = await host.handle(GUEST, { op: 'poll', runs: [{ runId: RUN_1, cursor: 0 }], waitMs: 0 }) as { runs: Array<{ data?: string }> };
+    return Buffer.from(poll.runs[0]?.data ?? '', 'base64').toString('utf8');
+  }
   return {
     host,
+    events,
     rows: () => ledger.query(new Set(['fixture-share']), 'all')[0]?.models ?? [],
     async open(kind: 'codex' | 'claude-code') {
       await host.handle(GUEST, {
@@ -224,8 +233,7 @@ function nativeUsageHost(model: string, startNative: NonNullable<Parameters<type
       });
       let startup = '';
       await vi.waitFor(async () => {
-        const poll = await host.handle(GUEST, { op: 'poll', runs: [{ runId: RUN_1, cursor: 0 }], waitMs: 0 }) as { runs: Array<{ data?: string }> };
-        startup = Buffer.from(poll.runs[0]?.data ?? '', 'base64').toString('utf8');
+        startup = await events();
         expect(startup).toMatch(/"t":"(?:started|start-failed)"/);
       });
       expect(startup).toContain('"t":"started"');
@@ -312,6 +320,92 @@ describe('native guest usage ledger', () => {
       await h.close();
     }
   });
+
+  // 7c48fd129a, unit (fake SDK and tunnel): a resumed SDK can omit child stream
+  // frames or its result. Check the sharer's per-model rows through the real host.
+  it.each(['complete only', 'streamed and complete', 'SDK alias'] as const)(
+    'Claude bills the child request once (%s)', async (mode) => {
+      const rootModel = 'claude-opus-4-6';
+      const childModel = 'claude-haiku-4-5';
+      const nativeId = 'c4b628ae-b521-4264-8e6c-9dd8b56b7cf7';
+      const parent = 'toolu_child';
+      const alias = mode === 'SDK alias';
+      const rootUsage = { input_tokens: 25, output_tokens: 4, cache_read_input_tokens: 50, cache_creation_input_tokens: 0 };
+      const childUsage = { input_tokens: 12, output_tokens: 8, cache_read_input_tokens: 3, cache_creation_input_tokens: 2 };
+      const sdkModel = (usage: typeof rootUsage) => ({
+        inputTokens: usage.input_tokens, outputTokens: usage.output_tokens,
+        cacheReadInputTokens: usage.cache_read_input_tokens, cacheCreationInputTokens: usage.cache_creation_input_tokens,
+      });
+      const start = (scope: string | null, id: string, model: string, usage: typeof rootUsage) => ({
+        type: 'stream_event', parent_tool_use_id: scope,
+        event: { type: 'message_start', message: { id, model, usage } },
+      });
+      const delta = (scope: string | null, usage: typeof rootUsage) => ({
+        type: 'stream_event', parent_tool_use_id: scope, event: { type: 'message_delta', usage },
+      });
+      let finishQuery!: () => void;
+      const queryClosed = new Promise<void>(resolve => { finishQuery = resolve; });
+      mockClaudeQuery.mockImplementation(({ prompt }: { prompt: AsyncIterable<unknown> }) => ({
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'system', subtype: 'init', session_id: nativeId };
+          await prompt[Symbol.asyncIterator]().next();
+          yield start(null, 'msg_root', rootModel, rootUsage);
+          yield delta(null, rootUsage);
+          if (mode !== 'complete only') {
+            yield start(parent, 'msg_child', childModel, childUsage);
+            yield delta(parent, { ...childUsage, output_tokens: 5 });
+          }
+          yield {
+            type: 'assistant', parent_tool_use_id: parent,
+            message: { id: 'msg_child', model: childModel, content: [{ type: 'text', text: 'child output' }], usage: childUsage },
+          };
+          if (alias) {
+            yield {
+              type: 'result', subtype: 'success', is_error: false, result: 'finished', total_cost_usd: 0,
+              usage: rootUsage,
+              modelUsage: { [rootModel]: sdkModel(rootUsage), [`${childModel}[1m]`]: sdkModel(childUsage) },
+            };
+            await queryClosed;
+          }
+        },
+        close: finishQuery, async setPermissionMode() {},
+      }));
+      vi.stubEnv('CLAUDE_CONFIG_DIR', root);
+      const agent = new ClaudeCodeAgent(nativeUsageDeps());
+      let handle!: AgentSessionHandle;
+      const h = nativeUsageHost(rootModel, async (options) => {
+        handle = await agent.startSession({
+          ...hostedStartOptions(options), ...(!alias ? { resumeSessionId: nativeId } : {}),
+        });
+        return handle;
+      });
+      try {
+        await h.open('claude-code');
+        if (!alias) expect(mockClaudeQuery).toHaveBeenCalledWith(expect.objectContaining({ options: expect.objectContaining({ resume: nativeId }) }));
+        await handle.send({ type: 'user', content: 'measure usage' });
+        await vi.waitFor(async () => expect(await h.events()).toContain('"type":"done"'));
+        expect(h.rows().filter(row => row.inputTokens || row.outputTokens)).toEqual(expect.arrayContaining([
+          expect.objectContaining({ model: rootModel, inputTokens: 25, outputTokens: 4 }),
+          expect.objectContaining({ model: childModel, inputTokens: 12, outputTokens: 8, cacheReadTokens: 3, cacheCreateTokens: 2 }),
+        ]));
+        expect(h.rows().reduce((sum, row) => sum + row.outputTokens, 0)).toBe(12);
+        expect(h.rows().reduce((sum, row) => sum + row.turns, 0)).toBe(1);
+        if (!alias) {
+          expect(handle.getUsageSnapshot().contextTokens).toBe(75);
+          const done = (await h.events()).trim().split('\n').map(line => JSON.parse(line))
+            .find(item => item.event?.type === 'done')?.event.data;
+          expect(done).toMatchObject({
+            reason: 'remote_daemon_closed',
+            requestUsage: { models: expect.arrayContaining([expect.objectContaining({ model: childModel, outputTokens: 8 })]) },
+          });
+        }
+      } finally {
+        await h.close();
+        mockClaudeQuery.mockReset();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 });
 
 describe('guest shadow workspace', () => {

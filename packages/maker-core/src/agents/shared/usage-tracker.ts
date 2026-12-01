@@ -147,14 +147,14 @@ export class UsageTracker {
    * compatible endpoints repeat input/cache on both frames. Field-wise max
    * preserves the final request snapshot without double counting repeats.
    */
-  upsertApiCallUsage(segmentId: string, usage: UsageSegment): void {
+  upsertApiCallUsage(segmentId: string, usage: UsageSegment, { updateContext = true } = {}): void {
     if (!segmentId) {
-      this.appendUsageSegment(usage);
+      this.appendUsageSegment(usage, updateContext);
       return;
     }
     const existingIndex = this.currentTurnSegmentIndex.get(segmentId);
     if (existingIndex === undefined) {
-      this.appendUsageSegment({ ...usage, id: segmentId });
+      this.appendUsageSegment({ ...usage, id: segmentId }, updateContext);
       return;
     }
     const existing = this.currentTurnSegments[existingIndex]!;
@@ -195,9 +195,11 @@ export class UsageTracker {
       false,
     );
     if (
-      merged.inputTokens > 0 ||
-      (merged.cacheReadTokens ?? 0) > 0 ||
-      (merged.cacheCreateTokens ?? 0) > 0
+      updateContext && (
+        merged.inputTokens > 0 ||
+        (merged.cacheReadTokens ?? 0) > 0 ||
+        (merged.cacheCreateTokens ?? 0) > 0
+      )
     ) {
       this.lastApi = {
         input: merged.inputTokens,
@@ -207,7 +209,7 @@ export class UsageTracker {
     }
   }
 
-  private appendUsageSegment(usage: UsageSegment): void {
+  private appendUsageSegment(usage: UsageSegment, updateContext = true): void {
     const normalized: UsageSegment = {
       ...usage,
       inputTokens: Math.max(0, usage.inputTokens),
@@ -222,7 +224,7 @@ export class UsageTracker {
     if (normalized.id)
       this.currentTurnSegmentIndex.set(normalized.id, this.currentTurnSegments.length);
     this.currentTurnSegments.push(normalized);
-    this.applyUsageDelta(normalized, true);
+    this.applyUsageDelta(normalized, true, updateContext);
     this.requestMeter.ingest(normalized);
   }
 
@@ -232,12 +234,13 @@ export class UsageTracker {
       'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreateTokens'
     >,
     isNewApiCall: boolean,
+    updateContext = true,
   ): void {
     const cr = usage.cacheReadTokens ?? 0;
     const cc = usage.cacheCreateTokens ?? 0;
 
     // lastApi: 覆盖, 反映"最后一次 API call" (如果入参全 0 则不覆盖，防止被没有 input_tokens 的 delta 冲掉)
-    if (isNewApiCall && (usage.inputTokens > 0 || cr > 0 || cc > 0)) {
+    if (updateContext && isNewApiCall && (usage.inputTokens > 0 || cr > 0 || cc > 0)) {
       this.lastApi.input = usage.inputTokens;
       this.lastApi.cacheRead = cr;
       this.lastApi.cacheCreate = cc;
