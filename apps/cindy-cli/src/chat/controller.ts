@@ -1475,8 +1475,12 @@ export class ChatController {
     const handle = this.handle;
     if (handle) {
       const next = permissionOptions(mode);
+      if (!handle.setPermissionMode || ((next.planMode || this.snapshot.permission === 'plan') && !handle.setPlanMode)) {
+        this.notice('chat.unsupported', { name: next.planMode || this.snapshot.permission === 'plan' ? '/plan' : '/permissions' }, 'warn');
+        return;
+      }
       try {
-        if (handle.setPermissionMode) await handle.setPermissionMode(next.permissionMode);
+        await handle.setPermissionMode(next.permissionMode);
         if (handle.setPlanMode) await handle.setPlanMode(next.planMode);
         else if (next.planMode) { this.notice('chat.unsupported', { name: '/plan' }, 'warn'); return; }
       } catch (error) { this.notice('chat.error', { message: errorText(error) }, 'error'); return; }

@@ -24,7 +24,7 @@ vi.mock('@cindy/maker-core', async () => ({
 
 const untilObserved = (assertion: () => void) => vi.waitFor(assertion, { interval: 1 });
 
-function fixture(agentKind: 'codex' | 'claude-code' = 'codex', trackInputDelivery = false) {
+function fixture(agentKind: 'codex' | 'claude-code' = 'codex', trackInputDelivery = false, methods: string[] = []) {
   let controller!: RemoteAgentHandleController;
   const restartRecovery = vi.fn();
   const deliver = (item: unknown) => client.onData(Buffer.from(JSON.stringify(item) + '\n'), false);
@@ -48,7 +48,7 @@ function fixture(agentKind: 'codex' | 'claude-code' = 'codex', trackInputDeliver
   const dispose = vi.fn(async () => undefined);
   controller = createRemoteAgentHandle({ client,
     trackInputDelivery,
-    started: { id: 'sdk-fixture', agentKind, model: 'fixture', shadowDir: '', methods: [], state: {} },
+    started: { id: 'sdk-fixture', agentKind, model: 'fixture', shadowDir: '', methods, state: {} },
     workspace: new ExecutorWorkspace({ workingDir: os.tmpdir() }),
     recordApproval() {}, newId: randomUUID, dispose,
   });
@@ -65,6 +65,29 @@ function fixture(agentKind: 'codex' | 'claude-code' = 'codex', trackInputDeliver
 }
 
 describe('remote stream close settles the product turn', () => {
+  // Unit, upstream a3bf522c53/f9bbbe8962: a replacement handshake
+  // is authoritative even if the last idle run had a stale busy snapshot.
+  it.each(['gain', 'lose'] as const)('uses the replacement run methods and state (%s)', async direction => {
+    const gaining = direction === 'gain';
+    const f = fixture('claude-code', true, gaining ? [] : ['setPlanMode']);
+    const handle = f.controller.handle;
+    const old = handle.setPlanMode;
+    try {
+      f.controller.onState({ turnRunning: true, preparing: true });
+      f.controller.onReconnected({ id: 'sdk-fixture', agentKind: 'claude-code', model: 'fixture', shadowDir: '',
+        methods: gaining ? ['setPlanMode'] : [], state: {} });
+      expect(handle.isTurnRunning?.()).toBe(false);
+      expect(handle.isPreparingUserTurn?.()).toBe(false);
+      if (gaining) {
+        expect(handle.setPlanMode).toBeTypeOf('function');
+        await handle.setPlanMode!(true);
+        expect(f.invoke.mock.lastCall?.[0][0]).toMatchObject({ op: 'call', method: 'setPlanMode' });
+      } else {
+        expect(handle.setPlanMode).toBeUndefined();
+        await expect(old!(true)).rejects.toThrow('REMOTE_AGENT_UNSUPPORTED');
+      }
+    } finally { await f.session.close(); }
+  });
   // Unit, upstream 26eae3bb0b: the CLI reads the proxy handle directly,
   // so unlike Session it cannot reattribute an unsettled prior terminal.
   it('projects only the owned terminal to the direct controller', async () => {

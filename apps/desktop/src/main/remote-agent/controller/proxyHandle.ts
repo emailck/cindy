@@ -300,7 +300,8 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
     onInteractionStateChange?: (state: 'waiting' | 'resolved' | 'cancelled') => void;
   }>();
   const readImage = deps.readImage ?? ((file: string) => fsp.readFile(file));
-  const supported = new Set(started.methods);
+  let supported = new Set(started.methods);
+  const optionalMethods = new Map<RemoteAgentMethod, unknown>();
   /** 连回后的新进程还没报过有内容的用量：先保留上一次的读数，界面不清零。 */
   let carriedUsage: unknown;
   /** 回到某条消息后、下一轮跑完前(Claude Code 要到下一次发送才在对方截断)：不能让出名额。 */
@@ -370,10 +371,17 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
   };
 
   /** 要对方 Agent 参与的调用：已让出名额就先连回来。 */
+  const requireMethod = (method: RemoteAgentMethod) => {
+    if (optionalMethods.has(method) && !supported.has(method)) {
+      throw new Error(`[REMOTE_AGENT_UNSUPPORTED] The other computer does not support ${method}.`);
+    }
+  };
   const call = async (method: RemoteAgentMethod, ...args: unknown[]) => {
     const end = link.begin();
     try {
-      return await (await link.ensure()).call(method, args);
+      const client = await link.ensure();
+      requireMethod(method);
+      return await client.call(method, args);
     } finally {
       end();
     }
@@ -384,7 +392,9 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
   const callIfLive = async (method: RemoteAgentMethod, ...args: unknown[]): Promise<boolean> => {
     const end = link.begin();
     try {
-      const live = await link.live();
+      const live = deps.trackInputDelivery && (method === 'setPlanMode' || method === 'setPermissionMode'
+        || method === 'setEffort' || method === 'setModel') ? await link.ensure() : await link.live();
+      requireMethod(method);
       if (!live) return false;
       await live.call(method, args);
       return true;
@@ -481,8 +491,10 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
     }
   }
 
-  const optional = <K extends keyof AgentSessionHandle>(method: RemoteAgentMethod, fn: AgentSessionHandle[K]) =>
-    (supported.has(method) ? { [method]: fn } : {}) as Partial<AgentSessionHandle>;
+  const optional = <K extends keyof AgentSessionHandle>(method: RemoteAgentMethod, fn: AgentSessionHandle[K]) => {
+    optionalMethods.set(method, fn);
+    return (supported.has(method) ? { [method]: fn } : {}) as Partial<AgentSessionHandle>;
+  };
 
   const handle: AgentSessionHandle = {
     get id() {
@@ -553,6 +565,7 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
       const end = link.begin();
       try {
         const live = await link.live();
+        requireMethod('requiresModelSwitchRebuild');
         return live ? (await live.call('requiresModelSwitchRebuild', [model, opts])) === true : false;
       } finally {
         end();
@@ -618,6 +631,14 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
       rewindPending = true;
       return result;
     }) as AgentSessionHandle['commitRewindFiles']),
+  };
+  const syncMethods = (methods: readonly string[]) => {
+    supported = new Set(methods);
+    const mutable = handle as unknown as Record<string, unknown>;
+    for (const [method, implementation] of optionalMethods) {
+      if (supported.has(method)) mutable[method] = implementation;
+      else delete mutable[method];
+    }
   };
 
   async function answerInteraction(request: InteractionRequest): Promise<RemoteAgentReply> {
@@ -693,8 +714,12 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
       && !(typeof state.pendingWake === 'number' && state.pendingWake > 0),
     onReconnected(next) {
       terminalOwnership = new RemoteTurnTerminalOwnership();
+      syncMethods(next.methods);
       const previousUsage = state.usage;
-      state = { ...state, ...next.state };
+      state = { ...state, turnRunning: false, preparing: false, ...next.state };
+      activeTurn = state.turnRunning === true;
+      terminalEventDelivered = false;
+      abortRequested = false;
       if (!isEmptyUsage(previousUsage) && isEmptyUsage(state.usage) && state.turnRunning !== true) {
         carriedUsage = previousUsage;
         state = { ...state, usage: previousUsage };

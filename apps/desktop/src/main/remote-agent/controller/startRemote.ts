@@ -493,7 +493,6 @@ async function prepareAndStartRemoteAgentSession(
   let autoReviewFallback = false;
   /** setVendorOptions 改过的内容：对方进程里的状态，连回后再告诉它一次。 */
   const vendorPatches: Record<string, unknown> = {};
-  let firstStarted: RemoteStartedInfo | null = null;
   /**
    * 回退 / 分叉的一次性选项(resumeSessionAt / forkSession)要等第一轮跑完才在对方生效：在那之前让出名额，
    * 连回时还要带上，否则回退悄悄失效。跑完一轮后再带会再截断一次，就不带了。
@@ -741,6 +740,7 @@ async function prepareAndStartRemoteAgentSession(
               relay?.reset();
               linkState = unfinished ? 'closed' : 'released';
               if (unfinished) controller?.onClosed(reason, error?.message, client.runId);
+              else controller?.onState({ turnRunning: false, preparing: false });
             }
             if (releasing === pendingRelease) releasing = null;
             finishRelease();
@@ -751,6 +751,7 @@ async function prepareAndStartRemoteAgentSession(
         if ((restart || (idleReclaimed && !controller?.hasActiveTurn())) && controller) {
           relay?.reset();
           linkState = 'released';
+          if (!restart) controller.onState({ turnRunning: false, preparing: false });
           deps.log?.info('remote agent connection released by the other computer', { kind, runId: client.runId, reason });
           if (restart) {
             // A first turn may already have changed local files before its first done.
@@ -1000,8 +1001,7 @@ async function prepareAndStartRemoteAgentSession(
    * (目录没给到，消息里的虚拟路径就落空；自动审查兜底没恢复则少了一道安全设置)。
    * 目录：打开时给的是第一次的列表，之后的增减在这里按运行中改目录的方式补发，与一直连着时的效果一致。
    */
-  async function reapply(client: RemoteAgentRunClient): Promise<void> {
-    const methods = new Set(firstStarted?.methods ?? []);
+  async function reapply(client: RemoteAgentRunClient, methods: ReadonlySet<string>): Promise<void> {
     const steps: Array<[RemoteAgentMethod, unknown[]]> = [];
     const same = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every((dir, index) => dir === b[index]);
     if (Object.keys(vendorPatches).length && methods.has('setVendorOptions')) steps.push(['setVendorOptions', [vendorPatches]]);
@@ -1041,13 +1041,15 @@ async function prepareAndStartRemoteAgentSession(
       try {
         await deps.reconnectAuthorization?.(() => stateNow() !== 'closed');
         requireOpen();
+        let methods: ReadonlySet<string> = new Set();
         const client = await connect(true, (started) => {
+          methods = new Set(started.methods);
           controller?.onReconnected(started);
         });
         touch();
         deps.log?.info('remote agent reconnected', { kind, runId: client.runId });
         try {
-          await reapply(client);
+          await reapply(client, methods);
         } catch (error) {
           // 补发失败：关掉这次开的进程、还回名额，保持已让出；待补发的内容都还在，下次调用重新连回再补。
           if (stateNow() === 'connected' && activeNow() === client) {
@@ -1125,7 +1127,6 @@ async function prepareAndStartRemoteAgentSession(
   if (signal.aborted) cancelStart();
   try {
     await connect(false, (started) => {
-      firstStarted = started;
       controller = createRemoteAgentHandle({
         trackInputDelivery: deps.trackInputDelivery,
         link,
