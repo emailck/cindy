@@ -1,6 +1,7 @@
 import { createShareQuota, SHARE_INSIGHTS_CHANNEL, emptyQuota } from '../share-quota';
 import { createProviderShareUsageStore } from '@cindy/remote-agent-host/providerShareUsageStore';
-import { createShareManager } from '../share-manager';
+import { createShareManager, ShareListRateLimitedError } from '../share-manager';
+import { retryAfterDeadline } from '@cindy/auth-client';
 import { startShareControl } from '../share-control';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
@@ -318,17 +319,23 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
           retire: retireGuestLinks,
           revoke: (match, purge) => purge ? host.purgeControllers(match, true) : host.abortControllers(match),
           async request(path, body, identity) {
+            const reading = body === undefined;
             for (let attempt = 0; attempt < 2; attempt++) {
               if (!current()) throw new Error('Account changed');
               const token = await options.auth.getToken();
               if (!token || !current()) throw new Error('Authentication unavailable');
               const response = await fetch((identity ? context.endpoints.authApiBaseUrl : context.endpoints.deviceLinkApiBaseUrl) + path, {
-                method: body === undefined ? 'GET' : 'POST', redirect: 'error',
+                method: reading ? 'GET' : 'POST', redirect: 'error',
                 headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
                 ...(body === undefined ? {} : { body: JSON.stringify(body) }),
                 signal: AbortSignal.any([signal!, AbortSignal.timeout(15000)]),
               });
-              if (response.status === 401 && attempt === 0 && current()) {
+              if (response.status === 429 && reading && !identity && current()) {
+                const retryAt = retryAfterDeadline(response);
+                await response.body?.cancel().catch(() => undefined);
+                throw new ShareListRateLimitedError(retryAt);
+              }
+              if (response.status === 401 && reading && attempt === 0 && current()) {
                 await response.body?.cancel();
                 if (await options.auth.refresh()) continue;
               }

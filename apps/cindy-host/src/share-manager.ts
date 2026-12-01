@@ -5,6 +5,15 @@ import { buildProviderShareLink, checkProviderShareGuestAccess, createProviderSh
   PROVIDER_SHARE_NEUTRAL_DEVICE_NAME, type ProviderShareOwned } from '@cindy/device-link';
 import type { ShareCommand } from './share-control';
 
+export class ShareListRateLimitedError extends Error {
+  constructor(readonly retryAt?: number) {
+    super('Share list is rate limited');
+  }
+}
+
+const SHARE_LIST_MAX_COOLDOWN_MS = 5 * 60_000;
+const SHARE_LIST_DEFAULT_COOLDOWN_MS = 30_000;
+
 export function createShareManager(options: {
   providerId: string; providerName: string; deviceId(): string | null; current(): boolean; enabled(): boolean;
   request(path: string, body?: unknown, identity?: boolean): Promise<unknown>;
@@ -15,6 +24,7 @@ export function createShareManager(options: {
 }) {
   let shares: ProviderShareOwned[] = [];
   let fetched = false; let refreshedAt = -Infinity; let lastAttempt = -Infinity;
+  let listRetryAfter = -Infinity;
   let inflight: Promise<void> | undefined;
   let mutationEpoch = 0;
   const known = new Set<string>();
@@ -37,12 +47,30 @@ export function createShareManager(options: {
     return 'access' in checked ? checked.access : null;
   }
   async function refresh(force = false) {
+    try {
+      await refreshOwned(force);
+    } catch (error) {
+      // Background and guest callers fall back to the existing snapshot's
+      // trust window. Owner commands still require a fresh read before writing.
+      if (force || !(error instanceof ShareListRateLimitedError)) throw error;
+    }
+  }
+  async function refreshOwned(force: boolean) {
     if (inflight) return inflight;
-    if (!force && performance.now() - lastAttempt < 5000) return;
+    const now = performance.now();
+    if (now < listRetryAfter) throw new ShareListRateLimitedError();
+    if (!force && now - lastAttempt < 5000) return;
     lastAttempt = performance.now();
     const epoch = mutationEpoch;
     inflight = (async () => {
-      const next = (await api.listOwned()).filter(share => share.hostDeviceId === options.deviceId() && share.providerId === options.providerId);
+      const owned = await api.listOwned().catch(error => {
+        if (error instanceof ShareListRateLimitedError) {
+          const delay = error.retryAt === undefined ? SHARE_LIST_DEFAULT_COOLDOWN_MS : error.retryAt - Date.now();
+          listRetryAfter = performance.now() + Math.min(SHARE_LIST_MAX_COOLDOWN_MS, Math.max(5_000, delay));
+        }
+        throw error;
+      });
+      const next = owned.filter(share => share.hostDeviceId === options.deviceId() && share.providerId === options.providerId);
       if (!options.current() || epoch !== mutationEpoch) throw new Error('Account or share state changed');
       const invalidated = [];
       for (const share of shares) for (const member of share.members) {

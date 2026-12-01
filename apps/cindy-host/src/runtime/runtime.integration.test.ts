@@ -113,6 +113,61 @@ async function shareHarness(prepareData?: (dir: string) => Promise<void>) {
 }
 
 describe('Node provider host', () => {
+  // 994e9d540b, integration with fake HTTP and relay: a single roster 429 must
+  // suppress both refresh sources and still let the already-trusted roster expire.
+  it.each(['seconds', 'date'] as const)('honors a %s Retry-After without extending the roster or replaying writes', async header => {
+    const [shareId, memberId, stranger] = Array.from({ length: 3 }, () => randomUUID());
+    const joinedAt = new Date().toISOString();
+    const roster = { shares: [{ shareId, providerId: 'anthropic', providerLabel: 'Test', hostDeviceId: 'host',
+      createdAt: joinedAt, requests: [], members: [{ memberId, displayName: 'Guest', avatarUrl: null, region: 'global', joinedAt, status: 'active' }] }] };
+    let reads = 0;
+    const posts = vi.fn();
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      if (init.method === 'POST') { posts(); return new Response(null, { status: header === 'seconds' ? 429 : 401 }); }
+      if (++reads === 2) {
+        const value = header === 'seconds' ? '90' : new Date(Date.now() + 90_000).toUTCString();
+        return new Response(null, { status: 429, headers: { 'Retry-After': value } });
+      }
+      return Response.json(roster);
+    }));
+    const h = await shareHarness();
+    try {
+      const socket = h.sockets[0];
+      const advance = async (seconds: number) => {
+        for (let i = 0; i < seconds; i++) {
+          socket.push({ v: PROTOCOL_VERSION, kind: 'pong' });
+          await vi.advanceTimersByTimeAsync(1_000);
+        }
+      };
+      const guest = async (id: string, member = memberId) => {
+        socket.push({ v: PROTOCOL_VERSION, kind: 'invoke', id, src: 'guest', dst: 'host',
+          providerShare: { shareId, source: { role: 'guest', memberId: member }, target: { role: 'host' } },
+          payload: { channel: 'maker:provider:list' } });
+        await vi.advanceTimersByTimeAsync(0);
+        return socket.result(id);
+      };
+      expect(await guest('before-limit')).toMatchObject({ ok: true });
+      await advance(5);
+      expect(reads).toBe(2);
+      await advance(7);
+      expect(await guest('unknown', stranger)).toMatchObject({ ok: false });
+      expect(await guest('still-trusted')).toMatchObject({ ok: true });
+      await expect(h.execute({ action: 'pause', id: memberId })).rejects.toThrow('rate limited');
+      expect(posts).not.toHaveBeenCalled();
+      await advance(58);
+      expect(await guest('expired')).toMatchObject({ ok: false, error: { code: 'ACCESS_REVOKED' } });
+      expect(reads).toBe(2);
+      await advance(26);
+      expect(reads).toBe(3);
+      await guest('recovered');
+      await vi.waitFor(() => expect(socket.result('recovered')).toMatchObject({ ok: true }));
+      await expect(h.execute({ action: 'pause', id: memberId })).rejects.toThrow();
+      await advance(7);
+      expect(posts).toHaveBeenCalledOnce();
+      expect(await guest('after-write-failure')).toMatchObject({ ok: true });
+    } finally { await h.host.stop(); vi.unstubAllGlobals(); await rm(h.dataDir, { recursive: true, force: true }); }
+  });
+
   // 37847ba798: production CLI guest wrapper, fake agent only. Existing native
   // cases close successfully and miss a timeout during the first release.
   it.each(['handle', 'release'] as const)('retries the same Codex guest after %s cleanup fails', async failure => {
