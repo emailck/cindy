@@ -97,8 +97,14 @@ export function createShareManager(options: {
         await options.ledger!.acknowledgeMemberCleanup(member);
       }
       const cleanedByLedger = (shareId: string, memberId: string) => pending.some(member => member.shareId === shareId && member.memberId === memberId);
+      // These members are already retired above and absent or inactive in `next`, so a
+      // failed purge only leaves data behind. Strict cleanup may reject (e.g. EBUSY); that
+      // must not fail this refresh, or the trusted roster ages out and every other member
+      // is refused. The orphan sweep below retries the purge on every refresh.
       for (const member of invalidated) {
-        if (!cleanedByLedger(member.shareId, member.memberId)) await options.revoke(member.match, member.purge);
+        if (!cleanedByLedger(member.shareId, member.memberId)) {
+          await options.revoke(member.match, member.purge).catch(() => undefined);
+        }
       }
       // On restart also remove deleted members' retained guest data.
       const orphaned = (peer: string) => {
@@ -107,7 +113,7 @@ export function createShareManager(options: {
           && !next.some(share => share.shareId === value.shareId && share.members.some(member => member.memberId === value.memberId));
       };
       options.retire?.(orphaned);
-      await options.revoke(orphaned, true);
+      await options.revoke(orphaned, true).catch(() => undefined);
       if (!options.current() || epoch !== mutationEpoch) throw new Error('Account or share state changed');
       shares = next; fetched = true; refreshedAt = performance.now(); blocked.clear();
       for (const share of shares) for (const request of share.requests) if (!known.has(request.requestId)) {

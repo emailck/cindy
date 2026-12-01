@@ -93,6 +93,25 @@ describe('CLI provider share management', () => {
     await h.manager.execute({ action: 'remove', id: h.memberId });
     expect(h.manager.access(h.peer)).toBeNull();
   });
+  // Review fix for 556db2b450: guest cleanup is now strict and can reject (EBUSY on a
+  // locked file). A failed purge of a member removed on the server must not fail the
+  // whole roster refresh, or the trusted snapshot ages out after 65s and every other
+  // member is refused. Unit, fake REST fixture; the next refresh retries the purge.
+  it('keeps refreshing the roster when a removed member cleanup fails, and retries it', async () => {
+    const h = fixture();
+    await h.manager.execute({ action: 'approve', id: h.requestId, code: '1234' });
+    await h.request('https://device-link.cindy.app/remove');
+    h.revoke.mockClear();
+    h.revoke.mockRejectedValueOnce(new Error('EBUSY: resource busy or locked'));
+    await expect(h.manager.refresh(true)).resolves.toBeUndefined();
+    expect(h.manager.access(h.peer)).toBeNull();
+    h.revoke.mockClear();
+    await h.manager.refresh(true);
+    expect(h.revoke.mock.calls.some(call => {
+      const [match, purge] = call as unknown as [(peer: string) => boolean, boolean];
+      return purge && match(h.peer);
+    })).toBe(true);
+  });
   it('keeps a removed member blocked when the subsequent snapshot fetch fails', async () => {
     const h = fixture();
     await h.manager.execute({ action: 'approve', id: h.requestId, code: '1234' });
