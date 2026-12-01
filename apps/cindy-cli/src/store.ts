@@ -15,6 +15,8 @@ export interface TaskRecord {
   agent: string;
   providerId: string;
   model: string;
+  /** Last applied reasoning effort, when known. Older records omit it. */
+  effort?: string | null;
   /** Native session id from the remote Agent; absent until the first turn reported one. */
   resumeSessionId?: string;
   /** First line of the first message, truncated; shown in the /resume list only. */
@@ -34,7 +36,8 @@ function isRecord(value: unknown): value is TaskRecord {
   if (typeof value !== 'object' || value === null) return false;
   const r = value as Record<string, unknown>;
   return ['sessionId', 'workingDir', 'target', 'targetLabel', 'agent', 'providerId', 'model', 'title'].every(key => typeof r[key] === 'string')
-    && typeof r.updatedAt === 'number' && (r.resumeSessionId === undefined || typeof r.resumeSessionId === 'string');
+    && typeof r.updatedAt === 'number' && (r.resumeSessionId === undefined || typeof r.resumeSessionId === 'string')
+    && (r.effort == null || typeof r.effort === 'string');
 }
 
 export interface TaskStore {

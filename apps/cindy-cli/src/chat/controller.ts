@@ -327,6 +327,8 @@ export class ChatController {
   private t: Translate;
   private handle: AgentSessionHandle | null = null;
   private opening: { abort: AbortController; input: QueuedMessage } | null = null;
+  private pendingEffort: { taskId: string; model: CatalogModel; value: string } | null = null;
+  private settingEffort: Promise<void> | null = null;
   private sessionId: string = randomUUID();
   private resumeSessionId: string | undefined;
   private title = '';
@@ -581,8 +583,18 @@ export class ChatController {
     this.foldSpeed();
     const usage = this.snapshot.usage;
     const index = this.snapshot.lines.length;
-    this.update({ pendingInputLine: index, phase: 'running', thinking: false, turnStartedAt: (this.deps.now ?? Date.now)(), ...(usage ? { usage: { ...usage, turnRate: null } } : {}) });
+    this.update({ pendingInputLine: index, phase: 'running', thinking: false, turnStartedAt: null, ...(usage ? { usage: { ...usage, turnRate: null } } : {}) });
     try {
+      const pending = this.pendingEffort;
+      this.pendingEffort = null;
+      if (this.settingEffort) await this.settingEffort;
+      if (this.sessionId !== taskId || this.handle !== handle || this.snapshot.exited) return;
+      if (pending?.taskId === taskId && pending.model === model && this.getSnapshot().phase === 'running') {
+        await this.applyEffort(pending.value, handle, taskId, model);
+      }
+      if (this.sessionId !== taskId || this.handle !== handle || this.snapshot.exited) return;
+      if (this.getSnapshot().phase !== 'running') { this.retainInput(input, true); return; }
+      this.update({ turnStartedAt: (this.deps.now ?? Date.now)() });
       await handle.send(this.userMessage(input));
       if (this.sessionId !== taskId || this.snapshot.exited) return;
       const text = message.display ?? message.text;
@@ -886,7 +898,8 @@ export class ChatController {
       }
       case 'error': {
         if (parent) return;
-        if (this.snapshot.phase === 'connecting' || event.turnScope === 'background') return;
+        if (this.snapshot.phase === 'connecting' || event.turnScope === 'background'
+          || (this.snapshot.phase === 'running' && this.snapshot.turnStartedAt === null)) return;
         this.commitLive();
         const message = this.remoteErrorText(typeof data.message === 'string' ? data.message : 'error');
         this.push({ kind: 'notice', text: this.t('chat.error', { message }), tone: 'error' });
@@ -896,7 +909,7 @@ export class ChatController {
       }
       case 'status': this.applyUsage(data); return;
       case 'done':
-        if (this.snapshot.phase !== 'running' || event.turnScope === 'background') return;
+        if (this.snapshot.phase !== 'running' || this.snapshot.turnStartedAt === null || event.turnScope === 'background') return;
         this.commitLive(); this.finishTurn(); void this.record(); return;
       default: return;
     }
@@ -1055,12 +1068,13 @@ export class ChatController {
     if (!model || !handle || !this.title) return;
     if (handle.id) this.resumeSessionId = handle.id;
     const record: TaskRecord = { sessionId: this.sessionId, workingDir: this.deps.workingDir, target: model.target, targetLabel: model.targetLabel,
-      agent: model.agent, providerId: model.providerId, model: model.model, title: this.title || '…', updatedAt: (this.deps.now ?? Date.now)(),
+      agent: model.agent, providerId: model.providerId, model: model.model, effort: this.snapshot.effort, title: this.title, updatedAt: (this.deps.now ?? Date.now)(),
       ...(this.resumeSessionId ? { resumeSessionId: this.resumeSessionId } : {}) };
     await this.deps.tasks.save(record).catch(() => undefined);
   }
 
   interrupt(): void {
+    this.pendingEffort = null;
     if (this.opening && this.snapshot.phase === 'connecting') {
       const { abort, input } = this.opening;
       this.opening = null;
@@ -1102,6 +1116,7 @@ export class ChatController {
     if (this.snapshot.exited) return;
     if (this.exitTimer) clearTimeout(this.exitTimer);
     this.cancelPrompt();
+    this.pendingEffort = null;
     this.localAbort?.abort();
     const opening = this.opening;
     this.opening = null;
@@ -1412,19 +1427,22 @@ export class ChatController {
   }
 
   private async selectModel(model: CatalogModel): Promise<void> {
+    this.pendingEffort = null;
+    if (this.settingEffort) await this.settingEffort;
     const previous = this.snapshot.model;
     const effort = model.efforts.includes(this.snapshot.effort ?? '') ? this.snapshot.effort : model.defaultEffort;
-    this.update({ model, effort });
-    await this.deps.saveModel?.({ target: model.target, providerId: model.providerId, model: model.model }).catch(() => undefined);
-    this.notice('chat.modelSelected', { model: model.modelName, where: this.where(model) });
-    if (!this.handle || !previous) return;
-    if (previous.target !== model.target || !this.handle.setModel) {
+    if (this.handle && previous?.target === model.target) {
+      if (!this.handle.setModel) { this.notice('chat.unsupported', { name: '/model' }, 'warn'); return; }
+      try { await this.handle.setModel(model.model, { providerId: model.providerId, ...(effort ? { effort: effort as Effort } : {}) }); }
+      catch (error) { this.notice('chat.error', { message: this.remoteErrorText(error) }, 'error'); return; }
+    } else if (this.handle && previous) {
       await this.newSession();
       this.notice('chat.modelNewSession', undefined, 'warn');
-      return;
     }
-    try { await this.handle.setModel(model.model, { providerId: model.providerId, ...(effort ? { effort: effort as Effort } : {}) }); }
-    catch (error) { this.notice('chat.error', { message: errorText(error) }, 'error'); }
+    this.update({ model, effort });
+    await this.record();
+    await this.deps.saveModel?.({ target: model.target, providerId: model.providerId, model: model.model }).catch(() => undefined);
+    this.notice('chat.modelSelected', { model: model.modelName, where: this.where(model) });
   }
 
   private async themeCommand(arg: string): Promise<void> {
@@ -1449,17 +1467,49 @@ export class ChatController {
   private async effortCommand(arg: string): Promise<void> {
     const model = this.snapshot.model;
     if (!model?.efforts.length) { this.notice('chat.effortNone', undefined, 'warn'); return; }
-    const apply = async (effort: string) => {
-      this.update({ effort });
-      try { await this.handle?.setEffort?.(effort as Effort); }
-      catch (error) { this.notice('chat.error', { message: errorText(error) }, 'error'); return; }
-      this.notice('chat.effort', { effort });
+    const taskId = this.sessionId;
+    const apply = async (value: string) => {
+      if (this.sessionId !== taskId || this.snapshot.model !== model) return;
+      if (this.handle && !this.handle.setEffort) { this.notice('chat.unsupported', { name: '/effort' }, 'warn'); return; }
+      if (this.snapshot.phase !== 'idle' || this.snapshot.pendingInputLine !== undefined) {
+        this.pendingEffort = { taskId, model, value };
+        this.notice('chat.effortNext', { effort: value });
+        return;
+      }
+      this.pendingEffort = null;
+      const prior = this.settingEffort;
+      const handle = this.handle;
+      const setting = (async () => {
+        if (prior) await prior;
+        await this.applyEffort(value, handle, taskId, model);
+      })();
+      this.settingEffort = setting;
+      try { await setting; }
+      finally { if (this.settingEffort === setting) this.settingEffort = null; }
     };
     if (arg) {
       if (!model.efforts.includes(arg)) { this.notice('chat.effortNone', undefined, 'warn'); return; }
       return apply(arg);
     }
     this.picker('picker.effort', model.efforts.map(effort => ({ label: effort })), index => apply(model.efforts[index]!), Math.max(0, model.efforts.indexOf(this.snapshot.effort ?? '')));
+  }
+
+  private async applyEffort(value: string, handle: AgentSessionHandle | null, taskId: string, model: CatalogModel): Promise<void> {
+    const current = () => this.sessionId === taskId && this.snapshot.model === model && this.handle === handle && !this.snapshot.exited;
+    if (!current()) return;
+    try {
+      if (handle) {
+        if (!handle.setEffort) throw new Error('[REMOTE_AGENT_UNSUPPORTED] setEffort');
+        await handle.setEffort(value as Effort);
+      }
+    } catch (error) {
+      if (current()) this.notice('chat.effortRefused', { effort: this.snapshot.effort ?? '—', reason: this.remoteErrorText(error) }, 'warn');
+      return;
+    }
+    if (!current()) return;
+    this.update({ effort: value });
+    this.notice('chat.effort', { effort: value });
+    await this.record();
   }
 
   private async permissionCommand(arg: string): Promise<void> {
@@ -1493,6 +1543,7 @@ export class ChatController {
   }
 
   private async newSession(): Promise<void> {
+    this.pendingEffort = null;
     this.saveTranscript();
     const handle = this.handle;
     this.handle = null;
@@ -1567,7 +1618,7 @@ export class ChatController {
     this.sessionId = record.sessionId;
     this.resumeSessionId = record.resumeSessionId;
     this.title = record.title;
-    this.update({ model, effort: model.efforts.includes(this.snapshot.effort ?? '') ? this.snapshot.effort : model.defaultEffort });
+    this.update({ model, effort: record.effort === null || model.efforts.includes(record.effort ?? '') ? record.effort ?? null : model.defaultEffort });
     // What the task showed before, as it was shown; the most recent part of a long one.
     const restored = saved.flatMap(restoreLine);
     if (restored.length) {

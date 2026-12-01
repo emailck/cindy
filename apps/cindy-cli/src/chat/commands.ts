@@ -5,7 +5,7 @@ export const COMMAND_REGISTRY = [
   { name: 'trust', aliases: [], descriptionKey: 'cmd.trust', parameterHint: '[on|off]', availability: 'any', action: 'trust' },
   { name: 'help', aliases: [], descriptionKey: 'cmd.help', parameterHint: '', availability: 'any', action: 'help' },
   { name: 'model', aliases: [], descriptionKey: 'cmd.model', parameterHint: '[model]', availability: 'idle', action: 'model' },
-  { name: 'effort', aliases: [], descriptionKey: 'cmd.effort', parameterHint: '[effort]', availability: 'idle', action: 'effort' },
+  { name: 'effort', aliases: [], descriptionKey: 'cmd.effort', parameterHint: '[effort]', availability: 'any', action: 'effort' },
   { name: 'permissions', aliases: [], descriptionKey: 'cmd.permissions', parameterHint: '[full|normal|plan]', availability: 'idle', action: 'permissions' },
   { name: 'plan', aliases: [], descriptionKey: 'cmd.plan', parameterHint: '', availability: 'idle', action: 'plan' },
   { name: 'compact', aliases: [], descriptionKey: 'cmd.compact', parameterHint: '[instructions]', availability: 'idle', action: 'compact' },

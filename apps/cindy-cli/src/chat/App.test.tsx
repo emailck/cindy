@@ -300,11 +300,13 @@ describe('terminal UI', () => {
     await type('later'); await type('\r');
     expect(ui.lastFrame()).toContain('Queued (1)');
     expect(ui.lastFrame()).toContain('Ctrl+S steer');
+    const messageUuid = controller.getSnapshot().queue[0]!.id;
     await type('\u001B[A');
     expect(controller.getSnapshot().queue).toEqual([]);
     expect(ui.lastFrame()).toContain('> later');
     await type('\u0013');
-    expect(steer).toHaveBeenCalledWith({ type: 'user', content: 'later' });
+    // 6972f9d369: editing before steering keeps the ID used by the Stop receipt.
+    expect(steer).toHaveBeenCalledWith({ type: 'user', content: 'later' }, { messageUuid });
     expect(ui.lastFrame()).toContain('[steer]');
     await type('\u001B[Z');
     expect(controller.getSnapshot().permission).toBe('normal');

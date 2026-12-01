@@ -45,7 +45,8 @@ function fakeHandle(onSend?: (push: (event: AgentEvent) => void) => void) {
     } }),
     setInteractionResolver: (next: InteractionResolver) => { resolver = next; },
     getUsageSnapshot: () => ({ tokenUsage: 1200, contextTokens: 10, contextWindow: 100, costUsd: 0.0123 }),
-    setModel: vi.fn(async () => {}), setPermissionMode: vi.fn(async () => {}), setPlanMode: vi.fn(async () => {}),
+    setModel: vi.fn(async () => {}), setEffort: vi.fn(async (_effort: string) => {}),
+    setPermissionMode: vi.fn(async () => {}), setPlanMode: vi.fn(async () => {}),
   };
   return { handle: handle as unknown as AgentSessionHandle & typeof handle, push, ask: (request: InteractionRequest, signal?: AbortSignal) => resolver!(request, signal) };
 }
@@ -459,6 +460,40 @@ describe('ChatController', () => {
     expect(old.handle.send).not.toHaveBeenCalled();
     expect(next.handle.close).not.toHaveBeenCalled();
     expect(next.handle.send).toHaveBeenCalledOnce();
+  });
+
+  // Unit, upstream 90be368784/dbcb5d8f1f/43a5942596: a busy task used to
+  // reject the command entirely. Only a confirmed setting may reach the
+  // next send and the task record used by a reopened controller.
+  it.each(['applied', 'refused', 'stopped'] as const)('settles the next-turn effort without overstating it (%s)', async scenario => {
+    const session = fakeHandle();
+    const route = model('vps', 'claude-a');
+    const { controller, saved } = setup([route], [session]);
+    await controller.init();
+    await controller.submit('first');
+    await controller.submit('/effort high');
+    expect(controller.getSnapshot().lines.at(-1)).toMatchObject({ text: expect.stringContaining('next turn') });
+    expect(controller.getSnapshot().effort).toBe('low');
+    expect(session.handle.setEffort).not.toHaveBeenCalled();
+    if (scenario === 'refused') session.handle.setEffort.mockRejectedValueOnce(new Error('unsupported effort'));
+    if (scenario === 'stopped') controller.interrupt();
+    else { session.push({ type: 'done', data: {} }); await controller.waitForTurn(); }
+    await controller.submit('next');
+    if (scenario === 'stopped') expect(session.handle.setEffort).not.toHaveBeenCalled();
+    else {
+      expect(session.handle.setEffort).toHaveBeenCalledExactlyOnceWith('high');
+      expect(session.handle.setEffort.mock.invocationCallOrder[0]).toBeLessThan(session.handle.send.mock.invocationCallOrder[1]!);
+    }
+    session.push({ type: 'done', data: {} });
+    await controller.waitForTurn();
+    const expected = scenario === 'applied' ? 'high' : 'low';
+    expect(controller.getSnapshot().effort).toBe(expected);
+    expect(saved.at(-1)).toMatchObject({ model: route.model, effort: expected });
+    const reopened = setup([route], [fakeHandle()], [saved.at(-1)!]);
+    await reopened.controller.init();
+    await reopened.controller.continueLatest();
+    await reopened.controller.submit('resume');
+    expect(reopened.opened[0]).toMatchObject({ model: route.model, effort: expected });
   });
 
   it('answers multi-select questions, sends plan feedback, and cycles permission modes', async () => {
