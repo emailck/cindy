@@ -156,3 +156,30 @@ Agent-Net、共享生图、插件引擎、订阅账号池。Claude 遥测默认�
   5 文件 368 通过，33.3s。
 - `pnpm check:test-hygiene`：与上一轮相同的 29 项基线上调（来自 `origin/main` 基线），本轮新增用例不在其中。
 - 未跑 `apps/cindy-host`、`apps/cindy-cli` 全量测试（本轮未改它们的代码），未用真实账号、未与新版 Desktop 联调。
+
+## 第四轮移植（2026-12-01）
+
+上游参照仍为 `v0.1.153`。按用户要求只做「满额时重连收回自己的空闲实例」与「用量账本退出前写盘」两项；
+未部署、未操作任何运行实例。用户要求验证只限 CLI，不跑 Desktop 整套用例。
+
+| 上游提交 | 落点 | 结论 |
+| --- | --- | --- |
+| `e8d33e3357`（`runHost.ts` 部分） | `remote-agent-host/src/host/runHost.ts` | 已移植。受邀者断线后以新 runId 重连同一任务时，若已满额会直接被 `[DEVICE_LIMIT]` 拒绝，旧的空闲实例要等闲置期限才收回。现在先核验权限与账号，再正常关闭自己那个空闲旧实例后准入；忙碌、启动或关闭中的实例、别的设备或 relay 的任务不动；下调上限后关了也腾不出名额时不关；旧实例关闭完成前仍占名额，关闭后再核验一次权限。开 run 时记下账号，账号已换时拒绝 |
+| `e8d33e3357`（其余） | 无 | 不移植：`caps.runCapacityAvailable` 与 `guestRelay.ts` 只供供应商组中转选机，CLI 提供端没有供应商组 |
+| `22506fe1ff` | 无 | 核对后不需要：CLI 的 `runtime/index.ts` 停止时已按「控制端 → `host.dispose()` → `provider.dispose()` → `ledger.flush()`」顺序写盘，`SIGTERM` 经 `lifecycle.ts` 走到这里；本分支账本延迟写盘仍是 1 秒 |
+| `14004d7213`、`239cadb1ac` | 无 | 不移植：前者把延迟写盘拉长到 60 秒并缓存配置，会扩大退出前丢数据的窗口；后者合并的是供应商组主机配置核对，CLI 不涉及 |
+
+故障半径：只作用于同一控制端的同一任务（同 `sessionId`、同 `relay`），不动 link、relay 与其它任务；
+不新增 op、字段或能力位，旧控制端无需适配。协议说明已补在 `protocol-compatibility.md` 远程任务数量设置一节。
+
+验证（Windows 本机，单 worker）：
+
+- 先红后绿：`limits.test.ts` 新增「replaces its own idle session at capacity」（直连与 relay 两例）、
+  「does not evict an ineligible instance」四例、「keeps the replacement reservation behind the old native close」，
+  并在「lowering limits」一例补了下调上限后不关旧实例的断言。修复前 4 例失败（重连被 `[DEVICE_LIMIT]` 拒绝），
+  修复后与 `guestHost.test.ts` 合跑 56 通过。`guestHost.test.ts` 的「account changed」一例按上游同提交改为先在有效账号下打开、
+  再切换账号（打开时账号已失效现在会被拒绝）。这两个文件位于 Desktop 目录，但测的是本包的 `createRemoteAgentHost`。
+- `packages/remote-agent-host`、`apps/cindy-host` 类型检查通过。
+- `apps/cindy-host`：103 通过、9 跳过、4 失败，失败的是此前记录过的 Windows 既有失败（`share-quota.test.ts` 2 项、
+  `runtime.integration.test.ts` 2 项），与本轮改动的路径无关；本轮未在改动前的代码上复跑对照。
+- 曾启动 Desktop `src/main/remote-agent` 整目录用例，按用户要求中止，不计入结果。未用真实账号、未与新版 Desktop 联调。

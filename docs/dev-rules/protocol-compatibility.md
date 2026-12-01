@@ -2862,6 +2862,11 @@ B 上的 Worker 是一条普通任务，`sessions.orca_remote_lead`(migration 01
   所以 O 只把受邀者任务交给 caps 声明了 `guestRelay` 的同账号 M；分享来的 M 本来就把 O 当受邀者隔离，不要求这个能力。
 - **提供方远程任务数量设置**：沿用 `maker:remote-agent:v1`，不加必填字段；`caps.maxRuns` 返回当前单设备上限（1～1000，旧解析器可读）。
   超限仍回 `REMOTE_AGENT_BUSY`，message 用 `[DEVICE_LIMIT]` / `[TOTAL_LIMIT]` 区分原因，旧端继续按忙碌处理。
+  **满额时同任务重连**（上游 `e8d33e3357`，CLI 提供端 2026-12-01 移植）：同一认证控制端、同一 `sessionId`、同一 `relay`
+  以新 runId 重连且已满额时，先核验当前权限与账号，再正常关闭自己那个已就绪且空闲的旧实例后准入；忙碌、启动中或
+  关闭中的实例、别的设备或别的 relay 的任务一律不动；主人下调上限后即使关掉旧实例也腾不出名额时不关。旧实例在原生进程
+  关闭完成前仍占名额，关闭后再核验一次权限。故障半径：只涉及这一个控制端的这一个任务，不动 link、relay 与其它任务。
+  不新增 op、字段或能力位，旧控制端无需适配；上游同提交的 `caps.runCapacityAvailable` 只供供应商组中转选机，CLI 提供端未移植。
   本机 `provider-share:command` 与同账号管理通道增加 `get-run-limits` / `set-run-limits` / `reset-run-limits`；
   `set-run-limits.limits` 只包含用户编辑过的 `perDevice` / `total`，写入端在锁内合并当前值并验证大小关系；
   未编辑字段不落盘，继续跟随默认值或此前显式设置。两个字段同时提供仍兼容。

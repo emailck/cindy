@@ -68,6 +68,72 @@ function request(runId = randomUUID(), extra: Record<string, unknown> = {}) {
   } } };
 }
 describe('provider computer session limits', () => {
+  // Unit, upstream e8d33e3357: real host open → replacement of an idle logical session.
+  // A reconnect uses a NEW runId; at capacity it was refused with DEVICE_LIMIT before
+  // startRun's superseded-instance cleanup could retire the guest's own idle instance.
+  it.each([undefined, 'aaaaaaaaaaaaaaaa'])('replaces its own idle session at capacity (relay=%s)', async relay => {
+    limits = { perDevice: 1, total: 1, idleMinutes: 30 };
+    const started = whenStarted(1);
+    const host = makeHost({}, started.onStarted);
+    const first = request(undefined, { sessionId: 'logical-session', ...(relay ? { relay } : {}) });
+    await host.handle('a', first);
+    await started.promise;
+    // setInteractionResolver runs at the end of startup; let its finally settle.
+    await new Promise(resolve => setImmediate(resolve));
+    await expect(host.handle('a', request(undefined, { sessionId: 'logical-session', ...(relay ? { relay } : {}) })))
+      .resolves.toEqual({});
+    expect(handles[0].close).toHaveBeenCalledOnce();
+    expect(host.limitUsage().total).toBe(1);
+  });
+  // Each row is a different refusal: never evict a busy instance, another device's or
+  // another relay scope's task, or retire an instance for a reconnect that is not allowed.
+  it.each(['busy', 'other-controller', 'other-relay', 'denied-provider'] as const)
+    ('does not evict an ineligible instance to reconnect (%s)', async reason => {
+      limits = { perDevice: 1, total: 1 };
+      const started = whenStarted(1);
+      let allowed = true;
+      const host = makeHost({ providerAccess: { resolve: async () => allowed ? 'p' : null,
+        isAllowed: () => allowed } }, started.onStarted);
+      await host.handle('a', request(undefined, { sessionId: 'same-session', relay: 'aaaaaaaaaaaaaaaa' }));
+      await started.promise;
+      await new Promise(resolve => setImmediate(resolve));
+      if (reason === 'busy') handles[0].isTurnRunning = () => true;
+      if (reason === 'denied-provider') allowed = false;
+      await expect(host.handle(reason === 'other-controller' ? 'b' : 'a', request(undefined,
+        { sessionId: 'same-session', relay: reason === 'other-relay' ? 'bbbbbbbbbbbbbbbb' : 'aaaaaaaaaaaaaaaa' })))
+        .rejects.toThrow(reason === 'denied-provider' ? 'PROVIDER_NOT_ALLOWED' : reason === 'other-controller' ? 'TOTAL_LIMIT' : 'DEVICE_LIMIT');
+      expect(handles[0].close).not.toHaveBeenCalled();
+      expect(host.limitUsage().total).toBe(1);
+    });
+  // The old instance keeps its slot until its native close finishes, and permission
+  // revoked during that close still refuses the replacement.
+  it('keeps the replacement reservation behind the old native close and rechecks permission afterwards', async () => {
+    limits = { perDevice: 1, total: 1 };
+    const started = whenStarted(1);
+    let allowed = true;
+    const host = makeHost({ providerAccess: { resolve: async () => 'p', isAllowed: () => allowed } }, started.onStarted);
+    await host.handle('a', request(undefined, { sessionId: 'same-session' }));
+    await started.promise;
+    await new Promise(resolve => setImmediate(resolve));
+    const closing = whenStarted(1);
+    let release!: () => void;
+    vi.mocked(handles[0].close).mockImplementation(() => {
+      closing.onStarted();
+      return new Promise<void>(resolve => { release = resolve; });
+    });
+    const replacing = host.handle('a', request(undefined, { sessionId: 'same-session' }));
+    // Attach the rejection assertion before settling the deferred close.
+    const result = expect(replacing).rejects.toThrow('PROVIDER_NOT_ALLOWED');
+    try {
+      await closing.promise;
+      expect(host.limitUsage().total).toBe(1);
+      await expect(host.handle('b', request())).rejects.toThrow('[TOTAL_LIMIT]');
+      allowed = false;
+    } finally { release(); }
+    await result;
+    expect(host.limitUsage().total).toBe(0);
+    expect(handles).toHaveLength(1);
+  });
   it('keeps defaults and advertises the configured limit', async () => {
     expect(DEFAULT_REMOTE_AGENT_LIMITS).toEqual({ perDevice: 16, total: 64, idleMinutes: 30 });
     const host = makeHost();
@@ -118,6 +184,10 @@ describe('provider computer session limits', () => {
     expect(handles).toHaveLength(2);
     limits = { perDevice: 1, total: 1 };
     expect(host.limitUsage().total).toBe(2);
+    expect(handles.every(h => vi.mocked(h.close).mock.calls.length === 0)).toBe(true);
+    // Above a lowered limit, closing its own idle instance would not make room:
+    // the reconnect is refused without closing anything.
+    await expect(host.handle('a', request(undefined, { sessionId: first.runId }))).rejects.toThrow('[DEVICE_LIMIT]');
     expect(handles.every(h => vi.mocked(h.close).mock.calls.length === 0)).toBe(true);
     await expect(host.handle('b', request())).rejects.toThrow('[TOTAL_LIMIT]');
     await host.handle('a', { op: 'close', runId: first.runId, mode: 'close', reason: 'navigation' });
