@@ -866,6 +866,7 @@ export class ChatController {
       }
       case 'error': {
         if (parent) return;
+        if (this.snapshot.phase === 'connecting' || event.turnScope === 'background') return;
         this.commitLive();
         const message = typeof data.message === 'string' ? data.message : 'error';
         this.push({ kind: 'notice', text: this.t('chat.error', { message }), tone: 'error' });
@@ -874,7 +875,9 @@ export class ChatController {
         return;
       }
       case 'status': this.applyUsage(data); return;
-      case 'done': this.commitLive(); this.finishTurn(); void this.record(); return;
+      case 'done':
+        if (this.snapshot.phase !== 'running' || event.turnScope === 'background') return;
+        this.commitLive(); this.finishTurn(); void this.record(); return;
       default: return;
     }
   }

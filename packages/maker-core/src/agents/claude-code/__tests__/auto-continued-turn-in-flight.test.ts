@@ -35,6 +35,7 @@ vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
 }));
 
 import { ClaudeCodeAgent } from '../index.js';
+import { sanitizeClaudeProjectKey } from '../claude-projects-fs.js';
 
 const tempDirs: string[] = [];
 const originalClaudeConfigDir = process.env.CLAUDE_CONFIG_DIR;
@@ -142,10 +143,15 @@ async function makeTempDir(): Promise<string> {
   return dir;
 }
 
-async function startSessionWithStream() {
+async function startSessionWithStream(resumeSessionId?: string) {
   const configDir = await makeTempDir();
   process.env.CLAUDE_CONFIG_DIR = configDir;
   const workingDir = await makeTempDir();
+  if (resumeSessionId) {
+    const projectDir = path.join(configDir, 'projects', sanitizeClaudeProjectKey(await fs.realpath(workingDir)));
+    await fs.mkdir(projectDir, { recursive: true });
+    await fs.writeFile(path.join(projectDir, `${resumeSessionId}.jsonl`), '{"type":"summary"}\n');
+  }
 
   const stream = createControlledStream();
   const fakeQuery = createFakeQuery(stream);
@@ -167,6 +173,7 @@ async function startSessionWithStream() {
     model: 'claude-opus-4-6',
     workingDir,
     permissionMode: 'acceptEdits',
+    resumeSessionId,
   });
 
   const events: AgentEvent[] = [];
@@ -222,6 +229,24 @@ afterEach(async () => {
 });
 
 describe('ClaudeCodeAgent auto-continued turn in-flight tracking', () => {
+  // Unit, upstream 26eae3bb0b: a resumed Query may emit a zero-turn
+  // result before the first real response; earlier cases only exercised fresh Queries.
+  it.each(['startup flush', 'empty success', 'slash command'] as const)('keeps the resumed terminal boundary for %s', async scenario => {
+    const id = 'resume-fixture';
+    const { handle, stream, events } = await startSessionWithStream(id);
+    const empty = { ...successResult(), session_id: id, result: '', num_turns: 0, duration_api_ms: 0, stop_reason: null };
+    try {
+      await handle.send({ type: 'user', content: scenario === 'slash command' ? '/compact' : 'continue' });
+      if (scenario === 'startup flush') stream.emit(empty);
+      if (scenario !== 'slash command') stream.emit(assistantText('real activity'));
+      stream.emit(empty);
+      await waitFor(() => !handle.isTurnRunning?.(), 'resumed turn finished');
+      expect(events.filter(event => event.type === 'done')).toHaveLength(1);
+    } finally {
+      stream.end();
+      await handle.close();
+    }
+  });
   it('marks the turn in-flight when assistant activity arrives without a send, and clears on result', async () => {
     const { handle, stream, events } = await startSessionWithStream();
 

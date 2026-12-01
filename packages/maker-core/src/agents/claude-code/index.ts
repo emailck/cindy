@@ -237,6 +237,24 @@ import { classifyShellCommand } from '../shared/auto-review.js';
 
 type ClaudeSdkEffort = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
 
+function isEmptyZeroTurnSuccessResult(raw: unknown): boolean {
+  const result = raw as { subtype?: unknown; is_error?: unknown; num_turns?: unknown; stop_reason?: unknown;
+    terminal_reason?: unknown; duration_api_ms?: number; result?: string; total_cost_usd?: number;
+    usage?: Record<string, unknown> } | null;
+  return result?.num_turns === 0 && result.is_error !== true
+    && (result.subtype === undefined || result.subtype === 'success')
+    && result.stop_reason == null && result.terminal_reason == null
+    && !(Number(result.duration_api_ms) > 0 || Number(result.total_cost_usd) > 0)
+    && !(typeof result.result === 'string' && result.result.trim())
+    && !Object.values(result.usage ?? {}).some(value => typeof value === 'number' && value > 0);
+}
+
+function isSlashCommandUserContent(content: string | ClaudeSdkContentBlock[] | undefined): boolean {
+  if (typeof content === 'string') return content.trimStart().startsWith('/');
+  const block = content?.find(item => item.type === 'text' && item.text.trim());
+  return block?.type === 'text' && block.text.trimStart().startsWith('/');
+}
+
 export function buildClaudeSystemPromptAppend(parts: {
   makerMemoryRules?: string;
   ghostRosterPrompt?: string;
@@ -3370,6 +3388,7 @@ export class ClaudeCodeAgent extends BaseAgent {
     // resumed queries may include prior transcript usage and must establish a
     // baseline unless request segments prove the delta independently.
     const modelUsageStartsAtZeroQueries = new WeakSet<Query>();
+    const resumedStartupQueries = new WeakSet<Query>();
     function restoreBridgeAutoCompactSnapshot(reason: string): void {
       const snapshot = bridgeCompactUsageSnapshot;
       bridgeCompactUsageSnapshot = null;
@@ -4267,6 +4286,7 @@ export class ClaudeCodeAgent extends BaseAgent {
 
         if (finalRemotePermissionMode === 'auto') nativeAutoQueries.add(remoteQuery);
         if (modelUsageCumulativeStartsAtZero) modelUsageStartsAtZeroQueries.add(remoteQuery);
+        if (resumeSdkSid) resumedStartupQueries.add(remoteQuery);
         return remoteQuery;
       }
 
@@ -4582,6 +4602,7 @@ export class ClaudeCodeAgent extends BaseAgent {
       }
       if (sdkStartPermissionMode === 'auto') nativeAutoQueries.add(query);
       if (modelUsageCumulativeStartsAtZero) modelUsageStartsAtZeroQueries.add(query);
+      if (resumeSdkSid) resumedStartupQueries.add(query);
       if (nativeCliAuth && typeof query.applyFlagSettings === 'function') {
         // 切模型 / effort / fast 走 applyFlagSettings,CLI 会借机全量重读设置(不经 ConfigChange):
         // 先复查工作区,命中就结束会话而不是把设置应用进去。
@@ -5728,6 +5749,18 @@ export class ClaudeCodeAgent extends BaseAgent {
             )?.parent_tool_use_id;
             const isTopLevelProviderActivity =
               typeof rawParentToolUseId !== 'string' || rawParentToolUseId.length === 0;
+            if (isTopLevelProviderActivity && (rawType === 'assistant' || rawType === 'stream_event')) {
+              resumedStartupQueries.delete(currentQ);
+            }
+            if (isTopLevelProviderActivity && rawType === 'result') {
+              const startupFlush = resumedStartupQueries.delete(currentQ)
+                && (sendInAcceptPhase || !isSlashCommandUserContent(replayableUserInput?.message.content));
+              const noProgress = !turnState.apiCalls && !turnState.toolUses && !turnState.sawCompactBoundary
+                && !turnState.hasEmittedText && !turnState.text;
+              if (!turnState.interruptRequested && queuedBridgeTurns === 0 && !hostAutoCompactInFlight
+                && noProgress && activeContinuationClaim()?.state !== 'awaiting'
+                && (!turnInFlight || startupFlush) && isEmptyZeroTurnSuccessResult(rawMsg)) continue;
+            }
             if (
               !turnInFlight &&
               !turnState.interruptRequested &&

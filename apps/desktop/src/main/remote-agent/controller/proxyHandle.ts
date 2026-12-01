@@ -10,7 +10,7 @@
  * 调用先连回同一个会话；只改设置的调用(换模型、权限档、计划模式、目录等)只记在本机，连回来时带上。
  */
 import fsp from 'node:fs/promises';
-import { markSessionSendTerminal, readSessionSendTerminalStatus, TurnDispatchRejectedError } from '@cindy/maker-core';
+import { isTerminalAgentErrorEvent, markSessionSendTerminal, readSessionSendTerminalStatus, TurnDispatchRejectedError } from '@cindy/maker-core';
 
 import type { RemoteAgentMethod, RemoteAgentReply, RemoteAgentReverseRequest, RemoteAgentTeardownReason } from '@cindy/device-link';
 import type {
@@ -308,6 +308,7 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
   // A delivered product terminal owns the turn. Transport teardown must not
   // replace its outcome (including provider errors and quota reset details).
   let terminalOwnership = new RemoteTurnTerminalOwnership();
+  let preparingDirectSend = false;
   let sendOwnerOptions: SendOptions | undefined;
   let terminalEventDelivered = false;
   let abortRequested = false;
@@ -421,17 +422,21 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
     if (encoded.wire.cindy?.autoReviewSourceContent) projectMessage(encoded.wire.cindy.autoReviewSourceContent);
     const beforeInterruption = interruption;
     const previousOwnerOptions = sendOwnerOptions;
-    if (method === 'send') {
+    const beginSend = () => {
       const previousActive = hasActiveProductTurn();
       terminalOwnership.beginSend(previousActive || abortRequested, callId, previousActive, abortRequested);
       sendOwnerOptions = opts;
       abortRequested = false;
       terminalEventDelivered = false;
       activeTurn = true;
-    }
+    };
+    if (method === 'send' && !deps.trackInputDelivery) beginSend();
     try {
       // Keep Session cancellation local; AbortSignal is never part of the wire payload.
-      await client.callWithId(callId, method, [wireMessage, encoded.wire], opts?.signal, onDispatch);
+      await client.callWithId(callId, method, [wireMessage, encoded.wire], opts?.signal, onDispatch && (() => {
+        if (method === 'send') beginSend();
+        onDispatch();
+      }));
       if (method === 'send') terminalOwnership.acceptSend(callId);
     } catch (error) {
       // The ordered error/done below already settles this send. Do not race it with
@@ -459,14 +464,19 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
   async function sendLikeTracked(method: 'send' | 'steer', message: UserMessage, opts?: SendOptions): Promise<void> {
     const end = link.begin();
     let dispatched = false;
+    if (deps.trackInputDelivery && method === 'send') preparingDirectSend = true;
     try {
-      await sendLike(method, message, opts, deps.trackInputDelivery ? () => { dispatched = true; } : undefined);
+      await sendLike(method, message, opts, deps.trackInputDelivery ? () => {
+        dispatched = true;
+        if (method === 'send') preparingDirectSend = false;
+      } : undefined);
     } catch (error) {
       if (deps.trackInputDelivery && !dispatched && !(error instanceof TurnDispatchRejectedError)) {
         throw new TurnDispatchRejectedError(error instanceof Error ? error.message : String(error), { cause: error });
       }
       throw error;
     } finally {
+      if (method === 'send') preparingDirectSend = false;
       end();
     }
   }
@@ -654,6 +664,13 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
       }
       if (currentTerminal) activeTurn = false;
       if (currentTerminal && typed.type === 'done') rewindPending = false;
+      if (deps.trackInputDelivery && (preparingDirectSend || !currentTerminal)
+        && (typed.type === 'done' || isTerminalAgentErrorEvent(typed))) {
+        // Keep Stop evidence without letting its earlier terminal finish the new turn.
+        const discarded = (typed.data as { discardedSteerMessageUuids?: unknown } | null)?.discardedSteerMessageUuids;
+        if (Array.isArray(discarded)) queue.push({ ...typed, type: 'status', data: { discardedSteerMessageUuids: discarded } });
+        return;
+      }
       for (const projected of projection.project(deps.mapEvent ? deps.mapEvent(typed) : typed)) queue.push(projected);
     },
     onState(next) {

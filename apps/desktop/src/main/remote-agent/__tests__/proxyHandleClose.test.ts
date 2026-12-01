@@ -24,12 +24,13 @@ vi.mock('@cindy/maker-core', async () => ({
 
 const untilObserved = (assertion: () => void) => vi.waitFor(assertion, { interval: 1 });
 
-function fixture(agentKind: 'codex' | 'claude-code' = 'codex') {
+function fixture(agentKind: 'codex' | 'claude-code' = 'codex', trackInputDelivery = false) {
   let controller!: RemoteAgentHandleController;
   const restartRecovery = vi.fn();
   const deliver = (item: unknown) => client.onData(Buffer.from(JSON.stringify(item) + '\n'), false);
-  const invoke = vi.fn(async (args: unknown[]) => {
+  const invoke = vi.fn(async (args: unknown[], options?: { beforeDispatch?(): void }) => {
     const request = args[0] as { op: string; callId: string };
+    options?.beforeDispatch?.();
     if (request.op === 'call') deliver({ t: 'result', callId: request.callId, ok: true });
     if (request.op === 'close') deliver({ t: 'closed', reason: 'closed' });
     return {};
@@ -46,6 +47,7 @@ function fixture(agentKind: 'codex' | 'claude-code' = 'codex') {
   }, randomUUID);
   const dispose = vi.fn(async () => undefined);
   controller = createRemoteAgentHandle({ client,
+    trackInputDelivery,
     started: { id: 'sdk-fixture', agentKind, model: 'fixture', shadowDir: '', methods: [], state: {} },
     workspace: new ExecutorWorkspace({ workingDir: os.tmpdir() }),
     recordApproval() {}, newId: randomUUID, dispose,
@@ -63,6 +65,29 @@ function fixture(agentKind: 'codex' | 'claude-code' = 'codex') {
 }
 
 describe('remote stream close settles the product turn', () => {
+  // Unit, upstream 26eae3bb0b: the CLI reads the proxy handle directly,
+  // so unlike Session it cannot reattribute an unsettled prior terminal.
+  it('projects only the owned terminal to the direct controller', async () => {
+    const f = fixture('claude-code', true);
+    const events = f.controller.handle.events()[Symbol.asyncIterator]();
+    try {
+      const direct = [];
+      const drain = (async () => { for (;;) {
+        const event = await events.next();
+        if (event.done) return;
+        direct.push(event.value);
+      } })();
+      await f.controller.handle.send({ type: 'user', content: 'prior' });
+      await f.controller.handle.abort();
+      await f.controller.handle.send({ type: 'user', content: 'next' });
+      f.deliver({ t: 'event', event: { type: 'done', source: 'claude-code', data: { reason: 'old tail' } } });
+      f.deliver({ t: 'event', event: { type: 'status', source: 'claude-code', data: { isRunning: true } } });
+      f.deliver({ t: 'event', event: { type: 'done', source: 'claude-code', data: { reason: 'empty success' } } });
+      f.deliver({ t: 'closed', reason: 'ended' });
+      await drain;
+      expect(direct.filter(e => e.type === 'done').map(e => e.data)).toEqual([{ reason: 'empty success' }]);
+    } finally { await f.session.close(); }
+  });
   it('reuses Session after an explicit remote preflight refusal without a stale tail fence', async () => {
     const f = fixture();
     try {
