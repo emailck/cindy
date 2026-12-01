@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createShareQuota, codexQuota, claudeQuota, type QuotaAccount } from './share-quota';
+import { createShareQuota, codexQuota, claudeQuota, emptyQuota, type QuotaAccount } from './share-quota';
 
 // Unit: public quota projection/management boundary, no agent module graph or credentials.
 // Gap: CLI previously had no insights response. Minimal inputs: one native window,
@@ -73,6 +73,28 @@ describe('CLI subscription quota sharing', () => {
     const h = await fixture(vi.fn(async () => { throw new Error('fake-secret-upstream-error'); }));
     expect((await h.quota.insights('guest', request)).result).toMatchObject({ status: { quota: 'unavailable' }, quota: null });
     await expect(h.quota.insights('guest', { ...request, providerId: 'other' })).rejects.toThrow();
+  });
+  // 117ab32272, unit: the existing failure case checks projection only. After
+  // one transient unavailable read, concurrent guests should see recovery
+  // before the successful snapshot would have expired.
+  it.each(['rejection', 'unavailable'] as const)('recovers from %s using a short cache and one shared retry', async failure => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000);
+    try {
+      const read = vi.fn(async () => account());
+      if (failure === 'rejection') read.mockRejectedValueOnce(new Error('fixture unavailable'));
+      else read.mockResolvedValueOnce(emptyQuota('unavailable'));
+      const h = await fixture(read);
+      const get = async (peer: string) => (await h.quota.insights(peer, request)).result.status.quota;
+      expect(await get('guest-a')).toBe('unavailable');
+      clock.mockReturnValue(102_000);
+      expect(await get('guest-b')).toBe('unavailable');
+      expect(read).toHaveBeenCalledOnce();
+      clock.mockReturnValue(104_000);
+      expect(await Promise.all([get('guest-a'), get('guest-b')])).toEqual(['ready', 'ready']);
+      clock.mockReturnValue(120_000);
+      expect(await get('guest-a')).toBe('ready');
+      expect(read).toHaveBeenCalledTimes(2);
+    } finally { clock.mockRestore(); }
   });
   it('projects native Codex generic windows with milliseconds and strips credits/identity', () => {
     const value = codexQuota({ rateLimits: { primary: { usedPercent: 25, windowDurationMins: 300, resetsAt: 2000 }, secondary: { usedPercent: 60, windowMinutes: 10080, resetsAt: 3000 }, credits: { hasCredits: true, unlimited: false, balance: '999' } }, rateLimitsByLimitId: null, rateLimitResetCredits: null }, 1000);

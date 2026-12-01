@@ -64,8 +64,15 @@ export async function createShareQuota(options: {
   let writing: Promise<unknown> = Promise.resolve();
   const read = () => {
     if (!cache || cache.until <= Date.now()) {
-      const value = options.read().catch(() => emptyQuota('unavailable'));
-      cache = { until: Date.now() + 30000, value };
+      const startedAt = Date.now();
+      const entry = {
+        until: Infinity,
+        value: options.read().catch(() => emptyQuota('unavailable')).then(result => {
+          entry.until = result.state === 'unavailable' ? Date.now() + 3000 : startedAt + 30000;
+          return result;
+        }),
+      };
+      cache = entry;
     }
     return cache.value;
   };
