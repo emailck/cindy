@@ -317,3 +317,16 @@ B 批沿用本地 `upstream` 提交和稳定版 `v0.1.153` 对照，在 `feature
 
 范围外：不移植同一官方提交中的 Pi、ACP、官方 `apps/host`、Desktop 专用计量或 Codex 其它独立结算路径，
 也不移植网关拆段和请求 ID 复用（`e627ad3d99`、`0e04903796`、`6e64d756c1`）；两项指定修复均落地。
+
+### C 批审核（2026-12-02）
+
+主 Agent 对照官方 `7c48fd129a` 审核，两项均通过，未发现多记：
+
+- `c9382eb7a1`：与官方同一思路——首帧只记 `last`；正常帧累计差额等于 `last`，余量为 0；缺帧时只把「差额减 `last`」的余量
+  以 `ingestRequestMeteringOnly` 记入请求计量，不参与逐请求定价；`last` 与差额不一致时只记差额。CLI 宿主对已结束轮次的迟到回执
+  （`turnScope: 'background'` 的 `status`）只进分享账本。
+- `8d995897c5`：子请求的流式与完整回执按「父工具调用 + 请求 ID」共用计量段，`upsertApiCallUsage` 逐字段取较大值并只把差额
+  写入请求计量，同一请求只记一次；子请求不再改写主任务上下文读数。SDK 无 `ResultMessage` 退出时的合成 `done` 带上本轮
+  `usageSegments` 与累计 `requestUsage`，与正常结束同形，账本按同一累计基线去重。
+- `packages/maker-core` 的计量也被本分支 Desktop 本地任务使用：行为变化只是补上原本漏记的部分。`packages/maker-core/AGENTS.md`
+  在 A、C 批共新增三条说明（Codex 关闭重试、Codex 累计对账、Claude 子请求合并），属移植之外的规则文件改动，待用户决定是否保留。
