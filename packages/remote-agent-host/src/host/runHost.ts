@@ -1848,6 +1848,12 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     try {
       for await (const event of handle.events()) {
         if (run.closing) break;
+        if (event.type === 'status' && event.source === 'codex' && event.turnScope === 'background'
+          && (event.data as { requestUsage?: unknown } | undefined)?.requestUsage) {
+          // A receipt for an already closed Codex turn is local to the ledger.
+          meterRunUsage(run, handle.model, event);
+          continue;
+        }
         if (!run.abortRequested && startsRemoteProductTurn(event)) run.activeTurn = true;
         const currentTerminal = (run.terminalOwnership ??= new RemoteTurnTerminalOwnership()).observe(event);
         if (currentTerminal) {

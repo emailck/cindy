@@ -17,18 +17,23 @@ import path from 'node:path';
 
 import {
   AUTO_REVIEW_DELEGATED_CONTINUATION,
+  CodexAgent,
   MAIN_OWNED_SEND_CONTEXT,
+  type AgentDeps,
   type AgentEvent,
   type AgentSessionHandle,
   type SendOptions,
   type UserMessage,
 } from '@cindy/maker-core';
+import { hostedStartOptions } from '@cindy/remote-agent-host';
+import { createProviderShareUsageStore } from '@cindy/remote-agent-host/providerShareUsageStore';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+import type { ThreadEventHandlers } from '../../../../../../packages/maker-core/src/agents/codex/app-server/host';
 import { managedSkillDigest } from '../managedSkillDigest';
 import { createRemoteAgentHost, hostSessionIdFor, type HostedStartInput } from '../host/runHost';
 import { TunnelLinkActivity } from '../host/linkActivity';
-import * as runTunnel from '../host/tunnel';
+import * as runTunnel from '@cindy/remote-agent-host/host/tunnel';
 
 const RUN_1 = '11111111-1111-4111-8111-111111111111';
 const RUN_2 = '22222222-2222-4222-8222-222222222222';
@@ -54,6 +59,7 @@ function makeHost(
     forkHosted?: Parameters<typeof createRemoteAgentHost>[0]['forkHosted'];
     purge?: (ids: readonly string[], nativeIds: readonly string[]) => Promise<void>;
     events?: AgentEvent[];
+    startNative?: (input: HostedStartInput) => Promise<AgentSessionHandle>;
     recordGuestUsage?: Parameters<typeof createRemoteAgentHost>[0]['recordGuestUsage'];
     recordOwnerUsage?: Parameters<typeof createRemoteAgentHost>[0]['recordOwnerUsage'];
     /** 任务开始时的账号是否仍是当前账号(缺省一直是)。 */
@@ -77,6 +83,7 @@ function makeHost(
     startHosted: async (input) => {
       const record: Started = { input, sends: [], calls: [] };
       started.push(record);
+      if (options.startNative) return options.startNative(input);
       const handle: AgentSessionHandle = {
         id: options.nativeId ?? `sdk-${input.hostSessionId}`,
         agentKind: input.kind,
@@ -177,6 +184,134 @@ beforeEach(() => {
 
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+function nativeUsageDeps(): AgentDeps {
+  const logger: AgentDeps['logger'] = {
+    trace() {}, debug() {}, info() {}, warn() {}, error() {}, fatal() {}, child: () => logger,
+  };
+  return {
+    binaryPath: process.execPath, logger, runtimeConfig: {},
+    auth: {
+      getState: async () => ({ authenticated: true }),
+      triggerLogin: async () => ({ authenticated: true }),
+      logout: async () => {}, getAuthEnv: async () => ({}),
+    },
+  };
+}
+
+function nativeUsageHost(model: string, startNative: NonNullable<Parameters<typeof makeHost>[1]>['startNative']) {
+  const ledger = createProviderShareUsageStore(path.join(root, 'usage.json'));
+  const tunnel = vi.spyOn(runTunnel, 'createRunTunnel').mockImplementation(async () => {
+    const activity = new TunnelLinkActivity();
+    return {
+      url: 'http://127.0.0.1:1', token: 'fixture-only',
+      sendWs() { throw new Error('Unexpected network request in usage regression'); },
+      closeWs() {}, linkActivity: () => activity.snapshot(), async close() {},
+    };
+  });
+  const host = makeHost([], {
+    startNative,
+    bindGuestProviderRoute: async () => ({ routeToken: 'fixture-only', modelIds: [model], release() {} }),
+    recordGuestUsage: (controller, usage) => ledger.record('fixture-share', controller, usage),
+  });
+  return {
+    host,
+    rows: () => ledger.query(new Set(['fixture-share']), 'all')[0]?.models ?? [],
+    async open(kind: 'codex' | 'claude-code') {
+      await host.handle(GUEST, {
+        op: 'open', runId: RUN_1, agentKind: kind, payload: { json: openPayload('usage-task', { options: { model } }) },
+      });
+      let startup = '';
+      await vi.waitFor(async () => {
+        const poll = await host.handle(GUEST, { op: 'poll', runs: [{ runId: RUN_1, cursor: 0 }], waitMs: 0 }) as { runs: Array<{ data?: string }> };
+        startup = Buffer.from(poll.runs[0]?.data ?? '', 'base64').toString('utf8');
+        expect(startup).toMatch(/"t":"(?:started|start-failed)"/);
+      });
+      expect(startup).toContain('"t":"started"');
+    },
+    async close() {
+      try {
+        await host.handle(GUEST, { op: 'close', runId: RUN_1, mode: 'close', reason: 'navigation' });
+        await ledger.flush();
+      } finally {
+        host.dispose();
+        tunnel.mockRestore();
+      }
+    },
+  };
+}
+
+describe('native guest usage ledger', () => {
+  // 7c48fd129a, unit (fake app-server and tunnel): Codex notifications through
+  // the real hosted event pump and ledger. Done-only fakes miss dropped and late frames.
+  it.each([
+    { name: 'recovers a gap and ignores reordered or replayed frames', baseline: 0, late: false, input: 30, output: 9 },
+    { name: 'excludes resumed history and bills late frames only once', baseline: 20, late: true, input: 20, output: 6 },
+  ])('Codex $name', async ({ baseline, late, input, output }) => {
+    const model = 'gpt-5.4';
+    const threadId = 'deadbeef';
+    const turnId = 'usage-turn';
+    const agent = new CodexAgent(nativeUsageDeps());
+    let handlers!: ThreadEventHandlers;
+    const request = vi.fn(async (method: string) => {
+      switch (method) {
+        case 'thread/start':
+        case 'thread/resume': return { thread: { id: threadId }, model, modelProvider: 'openai' };
+        case 'skills/list': return { data: [] };
+        case 'config/read': return { config: {} };
+        case 'environment/add': return {};
+        case 'experimentalFeature/list': return { data: [{ name: 'shell_tool', stage: 'stable', enabled: true }], nextCursor: null };
+        case 'mcpServerStatus/list': return { data: [], nextCursor: null };
+        default: throw new Error(`Unexpected Codex request: ${method}`);
+      }
+    });
+    Object.defineProperty(agent, 'getHost', { value: async (_id: unknown, _mode: unknown, options: { historyHome?: string }) => ({
+      request, getConnectionId: () => 'fixture-connection', isCodexProxyActive: () => false,
+      ensureStartedWithTimeout: async () => ({ userAgent: 'mock-codex/0.156.0', codexHome: options.historyHome }),
+      isCodexBrowserUseAvailable: () => false, hasThreadSubscription: () => false, async retire() {},
+      getSessionMcpConfig: () => ({}),
+      subscribeThread: (_id: string, value: ThreadEventHandlers) => {
+        handlers = value;
+        return { release() {} };
+      },
+      async unsubscribeThread() {},
+    }) });
+    const h = nativeUsageHost(model, (options) => agent.startSession({
+      ...hostedStartOptions(options), ...(baseline ? { resumeSessionId: threadId } : {}),
+    }));
+    const counts = (calls: number) => ({
+      totalTokens: calls * 17, inputTokens: calls * 14, cachedInputTokens: calls * 4,
+      outputTokens: calls * 3, reasoningOutputTokens: calls * 2,
+    });
+    const frame = (calls: number) => handlers.tokenUsageUpdated!({
+      threadId, turnId, tokenUsage: { total: counts(baseline + calls), last: counts(1) },
+    });
+    try {
+      await h.open('codex');
+      expect(request.mock.calls.some(([method]) => method === (baseline ? 'thread/resume' : 'thread/start'))).toBe(true);
+      handlers.turnStarted!({ threadId, turn: { id: turnId, status: 'inProgress', items: [] } });
+      frame(1);
+      if (!late) {
+        frame(3);
+        frame(2);
+        frame(3);
+      }
+      handlers.turnCompleted!({ threadId, turn: { id: turnId, status: 'completed', items: [] } });
+      await vi.waitFor(() => expect(h.rows()).toMatchObject([{ turns: 1 }]));
+      if (late) {
+        expect(h.rows()).toMatchObject([{ inputTokens: 10, outputTokens: 3 }]);
+        frame(2);
+        frame(2);
+      }
+      await new Promise<void>(resolve => setImmediate(resolve));
+      expect(h.rows()).toMatchObject([{
+        model, turns: 1, inputTokens: input, outputTokens: output, cacheReadTokens: input * 0.4,
+      }]);
+    } finally {
+      await h.close();
+    }
+  });
 });
 
 describe('guest shadow workspace', () => {

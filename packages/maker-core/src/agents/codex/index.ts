@@ -4378,9 +4378,11 @@ assertRouteCurrent();
       string,
       { generation: number; total: TokenUsageBreakdown }
     >();
+    const meteredCompletedTurns = new Set<string>();
     const resetAcceptedUsageCursors = (reason: string): void => {
       usageExecutionGeneration += 1;
       acceptedUsageTotalByThread.clear();
+      meteredCompletedTurns.clear();
       log.info('resetting Codex usage cursors for a new app-server execution generation', {
         generation: usageExecutionGeneration,
         reason,
@@ -11046,6 +11048,7 @@ assertRouteCurrent();
         return;
       }
       const completedTurnWasPlanMode = currentTurnPlanModeActive;
+      if (!suppressTerminalUi && turnOriginByTurnId.has(turn.id)) meteredCompletedTurns.add(turn.id);
       if (currentTurnId === turn.id || currentTurnId === null) {
         isTurnInFlight = false;
         currentTurnId = null;
@@ -12287,56 +12290,95 @@ assertRouteCurrent();
       },
       tokenUsageUpdated: (params) => {
         if (enqueueIfBufferedTurn(params.turnId, () => handlers.tokenUsageUpdated?.(params))) return;
-        if (shouldIgnoreStaleTurnEvent(params.turnId)) return;
-        const reportedWindow = params.tokenUsage?.modelContextWindow;
-        if (typeof reportedWindow === 'number' && Number.isFinite(reportedWindow) && reportedWindow > 0) {
-          lastNativeContextWindowTurnId = params.turnId || null;
+        const late = Boolean(hosted && params.threadId === threadId && meteredCompletedTurns.has(params.turnId));
+        if (!late) {
+          if (shouldIgnoreStaleTurnEvent(params.turnId)) return;
+          const reportedWindow = params.tokenUsage?.modelContextWindow;
+          if (typeof reportedWindow === 'number' && Number.isFinite(reportedWindow) && reportedWindow > 0) {
+            lastNativeContextWindowTurnId = params.turnId || null;
+          }
+          lastModelContextWindow = resolveUsageContextWindow(reportedWindow ?? null);
+          usageTracker.setContextWindow(lastModelContextWindow ?? 0);
         }
-        lastModelContextWindow = resolveUsageContextWindow(reportedWindow ?? null);
-        usageTracker.setContextWindow(lastModelContextWindow ?? 0);
         const last = params.tokenUsage?.last;
-        if (!last) return;
-        lastTurnTokenUsage = last;
-        const cached = last.cachedInputTokens ?? 0;
-        const cacheWrite = last.cacheWriteInputTokens ?? 0;
-        const totalInput = last.inputTokens ?? 0;
-        const uncachedInput = Math.max(0, totalInput - cached - cacheWrite);
+        const cached = last?.cachedInputTokens ?? 0;
+        const cacheWrite = last?.cacheWriteInputTokens ?? 0;
+        const totalInput = last?.inputTokens ?? 0;
         const cumulativeTotal = params.tokenUsage?.total;
         if (!cumulativeTotal) return;
         const previousCursor = acceptedUsageTotalByThread.get(params.threadId);
         const previousTotal =
           previousCursor?.generation === usageExecutionGeneration ? previousCursor.total : undefined;
-        const hasBillableLast =
-          last.inputTokens > 0 ||
-          last.cachedInputTokens > 0 ||
-          cacheWrite > 0 ||
-          last.outputTokens > 0 ||
-          last.reasoningOutputTokens > 0;
+        const totalCacheWrite = cumulativeTotal.cacheWriteInputTokens ?? previousTotal?.cacheWriteInputTokens ?? 0;
         // A lower cursor can be an out-of-order frame, so it is not sufficient
         // evidence of a new execution generation. A genuinely new thread gets
         // a distinct threadId and therefore a fresh map entry. Same-thread
         // resets need an explicit host/process generation before they can be
         // accepted safely; guessing here would double-charge delayed frames.
         const isNewUsageSegment =
-          hasBillableLast &&
           Number.isFinite(cumulativeTotal.totalTokens) &&
           cumulativeTotal.totalTokens > 0 &&
-          (previousTotal === undefined || cumulativeTotal.totalTokens > previousTotal.totalTokens);
+          (previousTotal === undefined || (
+            cumulativeTotal.totalTokens > previousTotal.totalTokens &&
+            cumulativeTotal.outputTokens >= previousTotal.outputTokens &&
+            cumulativeTotal.cachedInputTokens >= previousTotal.cachedInputTokens &&
+            totalCacheWrite >= (previousTotal.cacheWriteInputTokens ?? 0) &&
+            cumulativeTotal.inputTokens - previousTotal.inputTokens >=
+              cumulativeTotal.cachedInputTokens - previousTotal.cachedInputTokens +
+              totalCacheWrite - (previousTotal.cacheWriteInputTokens ?? 0)
+          ));
         if (isNewUsageSegment) {
-          const turnServiceTier = turnOriginByTurnId.get(params.turnId)?.serviceTier;
           acceptedUsageTotalByThread.set(params.threadId, {
             generation: usageExecutionGeneration,
-            total: { ...cumulativeTotal },
+            total: { ...cumulativeTotal, cacheWriteInputTokens: totalCacheWrite },
           });
-          usageTracker.ingestApiCallUsage({
-            inputTokens: uncachedInput,
-            // outputTokens already includes the reasoning subset. Adding
-            // reasoningOutputTokens again double-counts completion usage.
-            outputTokens: last.outputTokens ?? 0,
+          const turnOrigin = turnOriginByTurnId.get(params.turnId);
+          const model = turnOrigin?.model ?? activeTurnModel ?? mutableModel;
+          const request = {
+            inputTokens: Math.max(0, totalInput - cached - cacheWrite),
+            outputTokens: last?.outputTokens ?? 0,
             cacheReadTokens: cached,
             cacheCreateTokens: cacheWrite,
+          };
+          // Each execution generation's first total may include resumed history.
+          // For subsequent frames, reconcile the ledger with the cumulative difference.
+          const readDelta = Math.max(0, cumulativeTotal.cachedInputTokens - (previousTotal?.cachedInputTokens ?? 0));
+          const writeDelta = Math.max(0, totalCacheWrite - (previousTotal?.cacheWriteInputTokens ?? 0));
+          const delta = previousTotal ? {
+            inputTokens: Math.max(0, cumulativeTotal.inputTokens - previousTotal.inputTokens - readDelta - writeDelta),
+            outputTokens: Math.max(0, cumulativeTotal.outputTokens - previousTotal.outputTokens),
+            cacheReadTokens: readDelta,
+            cacheCreateTokens: writeDelta,
+          } : request;
+          const canBillLast = !late && last &&
+            request.inputTokens <= delta.inputTokens && request.outputTokens <= delta.outputTokens &&
+            request.cacheReadTokens <= delta.cacheReadTokens && request.cacheCreateTokens <= delta.cacheCreateTokens;
+          const remainder = canBillLast ? {
+            inputTokens: delta.inputTokens - request.inputTokens,
+            outputTokens: delta.outputTokens - request.outputTokens,
+            cacheReadTokens: delta.cacheReadTokens - request.cacheReadTokens,
+            cacheCreateTokens: delta.cacheCreateTokens - request.cacheCreateTokens,
+          } : delta;
+          const hasRemainder = Object.values(remainder).some(tokens => tokens > 0);
+          if (hasRemainder) usageTracker.ingestRequestMeteringOnly({ model, ...remainder });
+          if (late) {
+            if (hasRemainder) eventQueue.push({
+              type: 'status', source: 'codex', turnScope: 'background',
+              data: { requestUsage: usageTracker.getRequestMetering() },
+            });
+            return;
+          }
+          if (!canBillLast) {
+            if (hasRemainder) maybePushUsageRefresh();
+            return;
+          }
+          lastTurnTokenUsage = last;
+          const turnServiceTier = turnOrigin?.serviceTier;
+          if (Object.values(request).some(tokens => tokens > 0)) usageTracker.ingestApiCallUsage({
+            ...request,
+            // The reported output already includes the reasoning subset.
             reasoningTokens: last.reasoningOutputTokens ?? 0,
-            model: turnOriginByTurnId.get(params.turnId)?.model ?? activeTurnModel ?? mutableModel,
+            model,
             priceVariant: opts.resolveUsagePriceVariant?.({
               threadId: params.threadId,
               inputTokens: totalInput,
@@ -12371,7 +12413,7 @@ assertRouteCurrent();
             const snap = usageTracker.snapshot();
             memoryFlushController.onUsageUpdate(snap.contextTokens, snap.contextWindow);
           }
-        } else {
+        } else if (!late) {
           log.debug('ignoring duplicate or out-of-order Codex usage snapshot', {
             threadId: params.threadId,
             turnId: params.turnId,
@@ -12379,6 +12421,7 @@ assertRouteCurrent();
             cumulativeTotal: cumulativeTotal.totalTokens,
           });
         }
+        if (late) return;
         // 压缩风暴熔断 (见 compaction-storm.ts)。喂**上报的 input 总量**而不是
         // usageTracker 快照: 判据比的是「压缩前后同一口径的水位」, 而 tracker 的
         // contextTokens 掺了本地口径的换算与跨 turn 累计, 拿它比会把口径差当成压缩效果。

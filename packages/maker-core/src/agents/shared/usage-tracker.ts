@@ -80,6 +80,11 @@ export class RequestUsageTracker {
 export class UsageTracker {
   private requestMeter = new RequestUsageTracker();
   getRequestMetering() { return this.requestMeter.snapshot(); }
+
+  /** Bill tokens whose individual request boundary is unknown or already closed. */
+  ingestRequestMeteringOnly(usage: UsageSegment): void {
+    this.requestMeter.ingest(usage);
+  }
   // ── turn 累计 ────────────────────────────────────────────────────────────
   // 每次 ingestApiCallUsage 累加, endTurn 后由 resetCurrentTurn 清零。
   // 老链路对标: agentManager.ts:2362-2365 currentTurn{Input,Output,CacheRead,CacheCreate}Tokens
