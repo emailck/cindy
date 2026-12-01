@@ -1,6 +1,7 @@
 import { isPeerResetRetryableInvoke, bypassInvokeScheduling, resolveInvokePriority } from './invokePolicy.js';
 import { InvokeScheduler } from './invokeScheduler.js';
 import { SessionMessageReuse } from './sessionMessageReuse.js';
+import { summarizeQueuedKinds } from './transportBacklog.js';
 import {
   InboundInvokeTransferOptions,
   InvokeResultCache,
@@ -3607,22 +3608,7 @@ export class DeviceLinkClient {
       return false;
     }
 
-    // 死锁兜底:link 断开状态下 pending 冻结(不重试、不清理,只等 link 重建),
-    // 若 link-accept/link-open 丢失则永远等不到,满队列把所有新帧顶成 BACKPRESSURE。
-    // 队头滞留超过阈值即整队放弃 —— push 由重连 resync 补偿,invoke-result 的
-    // 原请求方早已超时;放弃后 baseSeq 前移,对端按新基线跳过这些 seq。
-    if (!this.isPeerSendReady(peer) && peer.pending.size > 0) {
-      const oldest = peer.pending.values().next().value as PendingReliableMessage | undefined;
-      if (
-        oldest
-        && this.monotonicNow() - oldest.enqueuedAt > this.timing.stalledLinkPendingMaxAgeMs
-      ) {
-        this.log.warn(
-          `abandoning ${peer.pending.size} stalled reliable frame(s) for peer ${env.dst.slice(0, 8)} (link down > ${this.timing.stalledLinkPendingMaxAgeMs}ms)`,
-        );
-        this.abandonReliablePending(env.dst, 'reliable link stalled; pending abandoned');
-      }
-    }
+    this.trimStalledReliableQueue(env.dst, peer, routedEnv.kind);
 
     const seq = peer.nextSeq;
     let frames: Envelope[];
@@ -5112,6 +5098,26 @@ export class DeviceLinkClient {
       pending.envelope.kind === 'push'
       || isTransportSkipPayload(pending.envelope.payload)
     );
+  }
+
+  private trimStalledReliableQueue(dst: string, peer: PeerTransportState, trigger: Envelope['kind']): void {
+    if (peer.sendPhase === 'ready') return;
+    const cutoff = this.monotonicNow() - this.timing.stalledLinkPendingMaxAgeMs;
+    const oldest = peer.pending.values().next().value;
+    if (!oldest || oldest.enqueuedAt >= cutoff) return;
+    const details = () => `trigger=${trigger} sendPhase=${peer.sendPhase} queue=[${summarizeQueuedKinds(peer.pending.values())}]`;
+    if (this.isDiscardablePending(oldest)) {
+      this.dropDiscardablePendingPrefix(dst, peer, false, `from stalled queue ${details()}`);
+    }
+    // An outstanding accept and replies without a negotiated deadline are not
+    // invalidated by age. Only abandon a down link's wholly stale remainder.
+    if (peer.sendPhase !== 'down' || peer.pending.size === 0) return;
+    for (const pending of peer.pending.values()) {
+      if (pending.enqueuedAt >= cutoff
+        || (pending.envelope.kind === 'invoke-result' && !isTransportSkipPayload(pending.envelope.payload))) return;
+    }
+    this.log.warn(`abandoning ${peer.pending.size} stalled reliable frame(s) for peer ${dst.slice(0, 8)} ${details()}`);
+    this.abandonReliablePending(dst, 'reliable link stalled; pending abandoned');
   }
 
   /**

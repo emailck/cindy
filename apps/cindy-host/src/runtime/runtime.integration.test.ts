@@ -21,7 +21,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, stat, symlink, link } from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PROVIDER_SHARE_RELAY_CAPABILITY, encodeReliableFrames, DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, PROTOCOL_VERSION, REMOTE_AGENT_CHANNEL, type Envelope, type WsLike, type RemoteAgentStreamItem, type RemoteAgentPollResult } from '@cindy/device-link';
+import { PROVIDER_SHARE_RELAY_CAPABILITY, encodeReliableFrames, DeviceLinkClient, DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, PROTOCOL_VERSION, REMOTE_AGENT_CHANNEL, type Envelope, type WsLike, type RemoteAgentStreamItem, type RemoteAgentPollResult } from '@cindy/device-link';
 import type { StartSessionOptions, AgentSessionHandle } from '@cindy/maker-core';
 import { HOST_ENDPOINTS } from '../config';
 import { createCliHost } from './index';
@@ -91,6 +91,34 @@ async function harness(startSession?: (options: StartSessionOptions) => Promise<
 }
 
 describe('Node provider host', () => {
+  // 222de29d17, integration with fake relay: discovery succeeds locally but its first
+  // result cannot be sent. Existing reconnect tests do not cover the host reply outbox.
+  it('skips offline reply retries and expires the original reply after online backpressure', async () => {
+    const h = await harness();
+    const send = vi.spyOn(DeviceLinkClient.prototype, 'sendInvokeResult').mockImplementation(() => { throw new Error('fixture backpressure'); });
+    try {
+      const socket = h.sockets[0];
+      const created = Date.now();
+      socket.request('invoke', 'queued', { channel: 'maker:provider:list' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(send).toHaveBeenCalledTimes(1);
+      socket.emit('close', 1006);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const offlineAttempts = send.mock.calls.length;
+      const reconnected = h.sockets.at(-1)!;
+      expect(reconnected).not.toBe(socket);
+      reconnected.ack();
+      vi.setSystemTime(created + 119_000);
+      await vi.advanceTimersByTimeAsync(1_000);
+      const attemptsBeforeExpiry = send.mock.calls.length;
+      send.mockRestore();
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect({ offlineAttempts, attemptsBeforeExpiry, expired: reconnected.result('queued') }).toEqual({
+        offlineAttempts: 1, attemptsBeforeExpiry: 2, expired: undefined,
+      });
+    } finally { send.mockRestore(); await h.host.stop(); await rm(h.dataDir, { recursive: true, force: true }); }
+  });
+
   // Production logging boundary: only fixed startup diagnostics may leave the quiet runtime.
   // Existing startup tests injected desktop loggers and missed CLI no-op wiring. Minimal input:
   // approved timing with secret extra fields plus an ordinary runtime log; integration fixture.

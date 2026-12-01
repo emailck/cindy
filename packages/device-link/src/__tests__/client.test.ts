@@ -7441,7 +7441,7 @@ describe('DeviceLinkClient', () => {
       }
     });
 
-    it('A:link 断开状态下 pending 滞留超阈值 → 新帧入队前整队放弃,不再 BACKPRESSURE', async () => {
+    it('A:link 断开状态下陈旧的 push 腾出空间,不再 BACKPRESSURE', async () => {
       const proto = DeviceLinkClient.prototype as unknown as { monotonicNow(): number };
       let nowMs = 1_000_000;
       const clock = vi.spyOn(proto, 'monotonicNow').mockImplementation(() => nowMs);
@@ -7460,11 +7460,51 @@ describe('DeviceLinkClient', () => {
         // 第 65 条:队头未过滞留阈值 → latest-wins 驱逐最旧 push 腾位入队,
         // 不再 BACKPRESSURE(link 恢复后仍可交付较新镜像)
         expect(() => h.client.sendPush('ctrl-1', 'maker:event', { overflow: true })).not.toThrow();
-        // 滞留超阈值后:入队前整队放弃,新帧不再被顶回
+        // 滞留超阈值后:入队前腾出空间,新帧不再被顶回
         nowMs += 51;
         expect(() => h.client.sendPush('ctrl-1', 'maker:event', { after: true })).not.toThrow();
         h.client.stop();
       } finally {
+        clock.mockRestore();
+      }
+    });
+
+    // 222de29d17, unit: existing stalled-push cases miss a younger result without a
+    // deadline. Send it through the real reply path and observe both peers on one relay.
+    it.each(['down', 'awaiting-confirm'] as const)('replays a deadline-free fragmented reply with a stale head while %s', async phase => {
+      let now = 1_000_000;
+      const h = makeHarness({ timing: { reconnectBaseMs: 5, reconnectMaxMs: 10, stalledLinkPendingMaxAgeMs: 50 } });
+      const clock = vi.spyOn(h.client as unknown as { monotonicNow(): number }, 'monotonicNow').mockImplementation(() => now);
+      h.client.start();
+      try {
+        await makeLinkDownPeer(h, 'peer-a');
+        const ws = h.current();
+        await establishInboundReliableLink(h, 'neighbor-stream', 1, 'peer-b');
+        const neighborGeneration = h.client.getPeerLinkGeneration('peer-b');
+        const neighbor = h.client.invoke('peer-b', { channel: 'maker:provider:list', args: [] });
+        const request = ws.sent.find(frame => frame.kind === 'invoke' && frame.dst === 'peer-b')!;
+        h.client.sendInvokeResult('peer-a', 'old', { ok: true, result: 'old' });
+        now += 45;
+        h.client.sendInvokeResult('peer-a', 'page', { ok: true, result: 'x'.repeat(350_000) });
+        now += 6;
+        if (phase === 'down') h.client.sendPush('peer-a', 'maker:event', { latest: true });
+        await establishInboundReliableLink(h, 'stream-peer-a', 1, 'peer-a', [
+          DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, DEVICE_LINK_CAPABILITY_RELIABLE_LINK_CONFIRM,
+        ]);
+        const accept = ws.sent.filter(frame => frame.kind === 'link-accept' && frame.dst === 'peer-a').at(-1)!;
+        if (phase === 'awaiting-confirm') h.client.sendPush('peer-a', 'maker:event', { latest: true });
+        ws.push({ v: PROTOCOL_VERSION, kind: 'invoke-result', src: 'peer-b', id: request.id, payload: { ok: true, result: 'healthy' } });
+        await expect(neighbor).resolves.toEqual({ ok: true, result: 'healthy' });
+        const start = ws.sent.length;
+        const payload = accept.payload as LinkAcceptPayload;
+        ws.push({ v: PROTOCOL_VERSION, kind: 'push', src: 'peer-a', payload: { channel: DEVICE_LINK_TRANSPORT_ACK_CHANNEL,
+          payload: { streamId: payload.transportStreamId, ackSeq: (payload.transportBaseSeq ?? 1) - 1, linkRequestId: accept.id } } });
+        expect(ws.sent.slice(start).filter(frame => frame.dst === 'peer-a' && frame.id === 'page').length).toBeGreaterThan(1);
+        expect(h.client.getPeerLinkGeneration('peer-b')).toBe(neighborGeneration);
+        expect(h.client.isLinkReady('peer-b')).toBe(true);
+        expect(h.current()).toBe(ws);
+      } finally {
+        h.client.stop();
         clock.mockRestore();
       }
     });

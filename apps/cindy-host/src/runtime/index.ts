@@ -146,10 +146,11 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
   const replies = new Map<string, { peer: string; id: string; result: InvokeResultPayload; expires: number }>();
   const reply = (peer: string, id: string, result: InvokeResultPayload) => {
     if (!current()) return;
-    try { client.sendInvokeResult(peer, id, result); replies.delete(`${peer}\0${id}`); }
+    const key = `${peer}\0${id}`;
+    try { client.sendInvokeResult(peer, id, result); replies.delete(key); }
     catch {
       // Shared host operations have their own idempotency keys. Keep bounded responses after socket backpressure.
-      if (replies.size < 64) replies.set(`${peer}\0${id}`, { peer, id, result, expires: Date.now() + 120_000 });
+      if (!replies.has(key) && replies.size < 64) replies.set(key, { peer, id, result, expires: Date.now() + 120_000 });
     }
   };
   async function invoke(frame: Envelope): Promise<void> {
@@ -280,7 +281,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
           }
           for (const [key, pending] of replies) {
             if (pending.expires < Date.now() || !authorized(pending.peer)) replies.delete(key);
-            else reply(pending.peer, pending.id, pending.result);
+            else if (client.getStatus() === 'online') reply(pending.peer, pending.id, pending.result);
           }
         })().catch(() => {
           enabled = false; admitted.clear(); void host.abortControllers(() => true);
