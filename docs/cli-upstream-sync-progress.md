@@ -225,3 +225,47 @@ A 批由本机 Codex CLI 实施，主 Agent 逐个提交对照官方 diff 审核
 
 两个修正均先红后绿；修正后 `apps/cindy-host` 114 通过、9 跳过、4 个已知 Windows 失败，`@cindy/host` 类型检查通过。
 `c8cad2d886` 另在 `packages/maker-core/AGENTS.md` 加了两行 Codex 关闭重试说明，属移植之外的规则文件改动，保留待用户决定。
+
+### B 批：终端客户端工作流程（2026-12-02）
+
+B 批沿用本地 `upstream` 提交和稳定版 `v0.1.153` 对照，在 `feature/cli-provider-host` 逐项签署提交。A 批未改。
+
+| 官方提交 | 落点 | 结论 / 本分支提交 |
+| --- | --- | --- |
+| `402091b0c1` | 共享 `controller/runClient.ts` | `a4f0faaa9c`：回执丢失时只用原 `callId` 查结果，不重发；确定未写出立即返回，保留原错误。 |
+| `ca2dc0221a`、`8f65023b53`、`6f15410b18`、`1d2732dd3d`、`6ef47d41d8`、`efabd6b027`，及 `fceffd8219` 的单条结算 | CLI `chat` 和共享远程代理 | `b48a8cd052`：未发送的队首可取回、重试、移除；送达待确认不重试；插话失败不结束当前回复。待发输入不写盘。 |
+| `6972f9d369` | Claude 适配器、CLI `chat/controller.ts` | `25b6fd5200`：Stop 先关闭有缓冲插话的旧 Query；按官方可选回执归还指定插话，旧宿主无回执不补发。 |
+| `42dd03d6f3`、`a5a45d2758`、`6a8ee107e6`、`190b32f3fe` | CLI 确认入口、复用的 Desktop 执行器 | `8d0faf687f`：本机按原操作补问一次，改权限、取消、关闭使迟到回答失效；分享凭证仍独立授权。 |
+| `26eae3bb0b` 的启动与归属部分 | Claude 适配器、共享代理、CLI 控制器 | `be25afcf19`：过滤恢复启动空回包和上一轮迟到终态；真正空成功及斜杠命令照常收口。 |
+| `e78e8b30e5`、`01091fdeaa`、`f8a99d738d`、`a5d5a1a766` | 共享拉取器及启动代理、CLI `shares.ts` | `b5eb960473`：首次暂不可用沿原两分钟窗口继续，暂停、撤销、停用单独分类并终止；重启只提供原线程续接，不重放。 |
+| `0ad02bfec4`、`43dc054a69` 的启动清理部分 | CLI `chat`、启动代理、共享 `runClient.ts` | `00f3aabb31`：连接中可按 Esc；迟到 `open` 只补偿关闭原 run，本机取消不代表远端退出。 |
+| `a3bf522c53`、`f9bbbe8962` | 共享代理与启动、CLI 权限命令 | `e5ac704eb4`：闲置回收后清除旧忙碌快照，按新方法表恢复设置和调用，缺方法明确提示。 |
+| `fca5ea2306` 的 Device Link 部分 | `device-link`、共享拉取器、CLI `link` 与 `session` | `9a367e81eb`：同一实际 peer 的新业务分片可延长拉取等待，最长五分钟；其他 peer 和共享 relay 不受影响。 |
+| `90be368784`、`dbcb5d8f1f`、`43a5942596` 的普通任务设置部分 | CLI `chat`、`store.ts` | `4dda64c18f`：运行中排期推理强度，下一轮发送前应用；拒绝不虚报。记录已生效的模型及推理强度，不移植智能路由。 |
+
+协议仅新增官方已有的可选 `discardedSteerMessageUuids` 事件数据，见
+[跨端协议兼容](dev-rules/protocol-compatibility.md#远程-agentagent-在另一台电脑运行)。无新 op、能力位或中转帧。
+`effort` 是 CLI 本机记录的可选字段；旧记录以目录默认值续接。归属和恢复的修改限定在原调用、原 run 或原目标的拉取器，
+不重建共享 relay。涉及自建中转的已有 payload 转发未改。
+
+验证（Windows，Vitest 单 worker）：
+
+- 红绿：`runClientReply.test.ts` 的回执核对 5 红、修复后 32 通过；迟到打开补偿 1 红、修复后 33 通过。
+  `controller.test.ts` 的失败队首、Stop 插话回执、启动取消、下一轮推理强度分别为 4、3、1、3 红，修复后最终 39 通过。
+  `abort-stops-background-tasks.test.ts` 2 红后 100 通过；`executor.test.ts` 4 红后 64 通过、10 条件跳过。
+- `auto-continued-turn-in-flight.test.ts` 1 红后 5 通过；`proxyHandleClose.test.ts` 轮次归属 1 红后 48 通过，
+  方法表 2 红后 50 通过。`connectionPool.test.ts` 仅运行设置恢复和原线程续接三项，3 通过、83 未选中。
+- `poll.test.ts` 分享错误 4 红后 27 通过，慢分片 1 红后 28 通过。`received.test.ts` 2 红后 9 通过；
+  `client.test.ts` 只跑分片进展一项，先红后绿，其余 348 项未选中。既有长文件的全文件耗时超过 5 秒，
+  新用例没有增加长等待。
+- `pnpm --dir <绝对包路径> exec tsc --noEmit -p tsconfig.json`：`remote-agent-host`、`device-link`、
+  `maker-core`、`cindy-cli`、`cindy-host` 通过。`maker-shared` 源码未改，未单独检查。
+- CLI 最终单测（排除 `remote.integration.test.ts`、`proxy.test.ts`）：105 通过、2 跳过、4 失败。
+  App 失败为焦点转义、Markdown 符号、背景探测和粘贴图片路径，和 A 批末尾记录的四项一致；
+  用户给出的初始基线是三项，本轮未在起点提交重跑。最后一轮新增的插话旧断言已改为核对原队列 ID，复跑通过。
+- 宿主单测（排除 `runtime.integration.test.ts`）：82 通过、4 跳过、2 个已知 `share-quota.test.ts` 偏好重读失败。
+  用户列出的两个 `runtime.integration.test.ts` 失败未复跑。上述排除文件包含启动宿主或本地监听的用例。
+
+未验证真实终端的 Light / Dark 目检、真实 Claude 进程、旧宿主与官方新版 Desktop 的实机互通、自建中转实机互通或完整 CI。
+按用户范围排除 `/fork`、附件失败找回、`/quota`、目录离线来源和后台调度、`4bb4d9513a` / `24278c9ecb`、`7c48fd129a`、
+`eb6e2dfc2e`、智能路由、官方 `apps/host` 与 Desktop renderer。未联网、启动应用或服务、修改运行实例、部署或推送。
