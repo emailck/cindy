@@ -136,3 +136,23 @@ Agent-Net、共享生图、插件引擎、订阅账号池。Claude 遥测默认�
 - `pnpm check:dev-docs` 10 通过。`pnpm check:test-hygiene` 报 29 项基线上调，移植前后完全相同，
   来自 `origin/main` 基线已更新到最新主干，本轮没有新增。
 - 未跑 e2e、未用真实账号、未与新版 Desktop 真实联调。
+
+## 第三轮移植（2026-12-01）
+
+上游参照从 `3b41f81e8c` 推进到稳定版 `v0.1.153`（`ba930fa870`）。本轮只处理分享相关的两项，
+其余候选留待后续轮次逐项核对；未提交、未部署、未操作任何运行实例。
+
+| 上游提交 | 落点 | 结论 |
+| --- | --- | --- |
+| `02f12f2cc5` | `remote-agent-host/src/host/guestUsage.ts` | 已移植。SDK 累计回执给流式上报的模型名加了 `[1m]` 后缀时，受邀者的实时 token 被记两次；结算时同时认带与不带后缀的名字，SDK 两种写法都报时各自只抵自己的 |
+| `fc33c8acda`（`wire.ts` 部分） | 无 | 核对后不移植：上游同一提交新增了 `readOnlyAttachmentPaths`，才需要在远程边界剥掉它。本分支的引用投影只保留附件计数和引用文字，`wire.ts` 解码与 maker-core 消费时都经过它，没有可被受邀者注入的本机路径。以后移植 IM 附件审阅那项功能时，必须连同这段远程边界的剥离一起移植 |
+
+验证（Windows 本机，单 worker）：
+
+- 先红后绿：`guestUsage.test.ts` 新增「settles live Claude tokens once across the [1m] alias」，修复前
+  「只有带后缀的写法」一例失败（`m[1m]` 多记 10/5/80/5），修复后 10 例通过，单文件 534ms。
+- `packages/remote-agent-host` 类型检查通过。
+- Desktop `guestUsage`、`guestHost`、`groupRelay`、`providerShareUsageStore`、`providerShareManagement`：
+  5 文件 368 通过，33.3s。
+- `pnpm check:test-hygiene`：与上一轮相同的 29 项基线上调（来自 `origin/main` 基线），本轮新增用例不在其中。
+- 未跑 `apps/cindy-host`、`apps/cindy-cli` 全量测试（本轮未改它们的代码），未用真实账号、未与新版 Desktop 联调。

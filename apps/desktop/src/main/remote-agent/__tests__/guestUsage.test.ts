@@ -51,6 +51,25 @@ describe('guest usage meter', () => {
     expect(meter.observe(done(result), 'root').every(row => row.inputTokens === 0 && row.outputTokens === 0)).toBe(true);
   });
 
+  // Unit, upstream 02f12f2cc5 (#13958): the SDK total names the streamed model with its
+  // context-window suffix, so a share guest's live tokens were billed a second time.
+  // When the SDK reports both spellings, each keeps its own pending tokens.
+  it.each([
+    ['suffix only in the SDK total', { 'm[1m]': 'settled', child: 'billed' }],
+    ['both spellings in the SDK total', { m: 'settled', 'm[1m]': 'billed', child: 'billed' }],
+  ] as const)('settles live Claude tokens once across the [1m] alias (%s)', (_name, expected) => {
+    const meter = createGuestUsageMeter('claude-code');
+    const tokens = { inputTokens: 10, outputTokens: 5, cacheReadTokens: 80, cacheCreateTokens: 5 };
+    const sdk = { inputTokens: 10, outputTokens: 5, cacheReadInputTokens: 80, cacheCreationInputTokens: 5 };
+    meter.observe({ type: 'status', data: { requestUsage: { epoch: 'native', models: [{ model: 'm', ...tokens }] } } } as AgentEvent, 'm');
+    const samples = meter.observe(done({ modelUsageCumulativeStartsAtZero: true,
+      modelUsage: Object.fromEntries(Object.keys(expected).map(model => [model, sdk])) }), 'm');
+    expect(Object.fromEntries(samples.map(({ model, inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens }) =>
+      [model, { inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens }])))
+      .toEqual(Object.fromEntries(Object.entries(expected).map(([model, state]) =>
+        [model, state === 'billed' ? tokens : { inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0 }])));
+  });
+
   it('reads Codex and Pi per-turn usage against the current model', () => {
     expect(createGuestUsageMeter('codex').observe(done({ usage: { promptTokens: 9, completionTokens: 4, cachedTokens: 3, cacheCreationTokens: 1 } }), 'gpt-5.5'))
       .toEqual([{ model: 'gpt-5.5', turns: 1, inputTokens: 9, outputTokens: 4, cacheReadTokens: 3, cacheCreateTokens: 1, sdkCostUsd: 0 }]);
