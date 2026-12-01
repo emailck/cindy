@@ -12,9 +12,29 @@ import {
 } from '@cindy/device-link';
 import { parseShareAgentDeviceId } from './catalog';
 import type { ShareTrustStore } from './trust-store';
+import { remoteAgentShareFailureCode } from '@cindy/remote-agent-host/controller/poller';
 
 export class ShareError extends Error {
-  constructor(public readonly code: 'INVALID_LINK' | 'OTHER_REGION' | 'NOT_FOUND' | 'PAUSED' | 'REMOVED' | 'UNAVAILABLE') { super(code); }
+  constructor(public readonly code: 'INVALID_LINK' | 'OTHER_REGION' | 'NOT_FOUND' | 'PAUSED' | 'REMOVED' | 'DISABLED' | 'UNAVAILABLE',
+    target = false) {
+    super(target ? `[REMOTE_AGENT_SHARE_${code}]` : code);
+  }
+}
+
+export function classifyShareFailure(error: unknown): ShareError['code'] | undefined {
+  if (error instanceof ShareError) return error.code;
+  const info = (error as { info?: { code?: string; message?: string } })?.info;
+  const cause = error instanceof Error ? error.cause : undefined;
+  switch (remoteAgentShareFailureCode(info ? Object.assign(new Error(info.message), { code: info.code }) : error)
+    ?? (cause instanceof ShareError ? `REMOTE_AGENT_SHARE_${cause.code}` : remoteAgentShareFailureCode(cause))) {
+    case 'REMOTE_AGENT_SHARE_PAUSED': return 'PAUSED';
+    case 'REMOTE_AGENT_SHARE_REMOVED':
+    case 'REMOTE_AGENT_SHARE_REVOKED':
+    case 'ACCESS_REVOKED': return 'REMOVED';
+    case 'REMOTE_DISABLED':
+    case 'REMOTE_AGENT_PROVIDER_NOT_ALLOWED': return 'DISABLED';
+    case 'REMOTE_AGENT_SHARE_UNAVAILABLE': return 'UNAVAILABLE';
+  }
 }
 
 export interface ShareTransport {
@@ -152,10 +172,10 @@ export function createGuestShares(transport: ShareTransport, options: { trust?: 
       if (!shareId) return agentDeviceId;
       current();
       // Not loaded yet is not "removed": load first, then decide.
-      const list = cache ?? await refresh().catch(() => { throw new ShareError('UNAVAILABLE'); });
+      const list = cache ?? await refresh().catch(() => { throw new ShareError('UNAVAILABLE', true); });
       const share = list.find(item => item.shareId === shareId);
-      if (!share) throw new ShareError('REMOVED');
-      if (share.status !== 'active') throw new ShareError('PAUSED');
+      if (!share) throw new ShareError('REMOVED', true);
+      if (share.status !== 'active') throw new ShareError('PAUSED', true);
       return providerShareHostPeer(share.shareId, share.hostDeviceId);
     },
   };

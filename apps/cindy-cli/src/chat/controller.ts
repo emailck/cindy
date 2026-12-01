@@ -16,6 +16,7 @@ import { createTranslator, type Language, type MessageKey, type Translate } from
 import type { ModelChoice, PermissionChoice } from '../profile';
 import { permissionOptions } from '../permissions';
 import { shareFailure } from '../received';
+import { classifyShareFailure } from '../shares';
 import type { RemoteTaskRequest } from '../session';
 import { taskTitle, type TaskRecord, type TaskStore } from '../store';
 import { fenceAfter, stableMarkdownEnd } from './markdown';
@@ -557,6 +558,14 @@ export class ChatController {
     this.notice(unsent ? 'chat.notSent' : 'chat.deliveryUnknown', undefined, 'warn');
   }
 
+  private remoteErrorText(error: unknown): string {
+    if (this.snapshot.model?.shared && classifyShareFailure(error)) {
+      const failure = shareFailure(error);
+      return this.t(failure.messageKey, failure.vars);
+    }
+    return errorText(error);
+  }
+
   private async send(message: QueuedMessage): Promise<void> {
     if (this.snapshot.phase !== 'idle' || this.snapshot.pendingInputLine !== undefined) { this.enqueue(message); return; }
     const model = this.snapshot.model;
@@ -584,7 +593,7 @@ export class ChatController {
     } catch (error) {
       if (this.sessionId !== taskId || this.snapshot.exited) return;
       this.retainInput(input, definitelyUnsent(error));
-      this.notice('chat.error', { message: errorText(error) }, 'error');
+      this.notice('chat.error', { message: this.remoteErrorText(error) }, 'error');
       this.finishTurn('error');
     } finally {
       if (this.sessionId === taskId && !this.snapshot.exited) {
@@ -725,7 +734,7 @@ export class ChatController {
       return handle;
     } catch (error) {
       this.update({ phase: 'idle' });
-      this.notice('chat.startFailed', { reason: errorText(error) }, 'error');
+      this.notice('chat.startFailed', { reason: this.remoteErrorText(error) }, 'error');
       return null;
     }
   }
@@ -868,7 +877,7 @@ export class ChatController {
         if (parent) return;
         if (this.snapshot.phase === 'connecting' || event.turnScope === 'background') return;
         this.commitLive();
-        const message = typeof data.message === 'string' ? data.message : 'error';
+        const message = this.remoteErrorText(typeof data.message === 'string' ? data.message : 'error');
         this.push({ kind: 'notice', text: this.t('chat.error', { message }), tone: 'error' });
         const terminal = data.isTerminal ?? (data.willRetry === undefined ? true : !data.willRetry);
         if (terminal) this.finishTurn('error');

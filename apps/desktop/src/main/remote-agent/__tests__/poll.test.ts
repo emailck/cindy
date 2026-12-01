@@ -459,31 +459,38 @@ describe('multiplexed poll', () => {
     expect(sink.lost?.reason).toBe('unreachable');
     expect(recoverAuthorization).toHaveBeenCalledOnce();
 
-    const revoked = collector(randomUUID());
-    revoked.run.recoverAuthorization = recoverAuthorization;
-    new RemoteAgentPoller(async () => { throw Object.assign(new Error(code), { code }); }).register(revoked.run);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(revoked.lost?.error.code).toBe(code);
-    expect(recoverAuthorization).toHaveBeenCalledOnce();
+    if (code === 'ACCESS_REVOKED') {
+      const revoked = collector(randomUUID());
+      revoked.run.recoverAuthorization = recoverAuthorization;
+      new RemoteAgentPoller(async () => { throw Object.assign(new Error(code), { code }); }).register(revoked.run);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(revoked.lost?.error.code).toBe(code);
+      expect(recoverAuthorization).toHaveBeenCalledOnce();
+    }
   });
 
-  it('resumes polling after temporary share refusal without replaying data', async () => {
+  // Unit, upstream e78e8b30e5 and 01091fdeaa: a share lookup can be
+  // unavailable on the first poll. A subsequent definitive refusal is different.
+  it.each(['recovers', 'REMOTE_AGENT_SHARE_PAUSED', 'ACCESS_REVOKED', 'REMOTE_DISABLED'] as const)(
+    'settles first temporary share unavailability (%s)', async outcome => {
     vi.useFakeTimers();
     const sink = collector(randomUUID());
-    let failure: string | null = 'DEVICE_OFFLINE';
-    const poller = new RemoteAgentPoller(async () => {
-      if (failure) throw Object.assign(new Error(failure), { code: failure });
-      return { runs: [{ runId: sink.run.runId, cursor: 2, data: Buffer.from('ok').toString('base64'), done: true }] };
-    });
+    let failure = 'REMOTE_AGENT_SHARE_UNAVAILABLE';
+    const transport = vi.fn(async () => failure
+      ? { ok: false, error: { code: failure, message: 'share lookup failed' } }
+      : { ok: true, result: { runs: [{ runId: sink.run.runId, cursor: 2, data: Buffer.from('ok').toString('base64'), done: true }] } });
+    const poller = new RemoteAgentPoller(remoteAgentInvoker('share-target', transport));
     poller.register(sink.run);
     await vi.advanceTimersByTimeAsync(1);
-    failure = 'REMOTE_AGENT_SHARE_UNAVAILABLE';
-    await vi.advanceTimersByTimeAsync(5_000);
-    failure = null;
-    await vi.advanceTimersByTimeAsync(5_000);
     expect(sink.lost).toBeNull();
-    expect(sink.text()).toBe('ok');
-    expect(sink.done).toBe(true);
+    failure = outcome === 'recovers' ? '' : outcome;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(transport).toHaveBeenCalledTimes(2);
+    if (outcome === 'recovers') {
+      expect(sink.lost).toBeNull();
+      expect(sink.text()).toBe('ok');
+      expect(sink.done).toBe(true);
+    } else expect(sink.lost).toMatchObject({ reason: 'read-failed', error: { code: outcome } });
   });
 
   // Regression: an open circuit breaker (after a short network wobble) used to end the

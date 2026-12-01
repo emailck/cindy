@@ -17,8 +17,8 @@ import { buildProviderShareLink, providerShareHostPeer } from '@cindy/device-lin
 import { describe, expect, it } from 'vitest';
 import { createTranslator } from './i18n';
 import { CliError } from './profile';
-import { runReceived } from './received';
-import { createGuestShares, ShareError } from './shares';
+import { runReceived, shareFailure } from './received';
+import { createGuestShares } from './shares';
 import { createShareTrustStore } from './trust-store';
 
 const SERVER = 'https://link.example.test';
@@ -55,6 +55,17 @@ const received = (status: 'active' | 'paused') => ({ shareId: 'share-1', memberI
   hostDeviceId: 'host-device', deviceName: 'Cindy', owner, status, hostOnline: true, hostCapable: true });
 
 describe('cindy received', () => {
+  // Unit, upstream e78e8b30e5/01091fdeaa: local resolution and the remote
+  // refusal for that same route should render the same reason.
+  it.each(['PAUSED', 'REMOVED'] as const)('uses the same share reason for local and remote %s', async status => {
+    const shares = createGuestShares(service({ received: status === 'PAUSED' ? [received('paused')] : [] }).transport);
+    const local = await shares.resolveTarget('share:share-1').catch(shareFailure);
+    const remote = shareFailure(Object.assign(new Error('share refused'), {
+      code: status === 'PAUSED' ? 'REMOTE_AGENT_SHARE_PAUSED' : 'ACCESS_REVOKED',
+    }));
+    expect(remote.code).toBe(`SHARE_${status}`);
+    expect(remote).toEqual(local);
+  });
   it('shows who shares what and sends nothing when the user declines', async () => {
     const api = service();
     const { lines, value } = deps(createGuestShares(api.transport), 'n');
@@ -143,7 +154,7 @@ describe('cindy received', () => {
     const active = createGuestShares(service({ received: [received('active')] }).transport);
     expect(await active.resolveTarget('share:share-1')).toBe(providerShareHostPeer('share-1', 'host-device'));
     expect(await active.resolveTarget('same-account-device')).toBe('same-account-device');
-    await expect(createGuestShares(service({ received: [received('paused')] }).transport).resolveTarget('share:share-1')).rejects.toEqual(new ShareError('PAUSED'));
-    await expect(createGuestShares(service({ received: [] }).transport).resolveTarget('share:share-1')).rejects.toEqual(new ShareError('REMOVED'));
+    await expect(createGuestShares(service({ received: [received('paused')] }).transport).resolveTarget('share:share-1')).rejects.toMatchObject({ code: 'PAUSED' });
+    await expect(createGuestShares(service({ received: [] }).transport).resolveTarget('share:share-1')).rejects.toMatchObject({ code: 'REMOVED' });
   });
 });

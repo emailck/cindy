@@ -755,7 +755,7 @@ async function prepareAndStartRemoteAgentSession(
             controller.onInterrupted(() => {
               hasHistory = true;
               restartResumeRequired = true;
-            });
+            }, { reason, runId: client.runId });
           }
           return;
         }

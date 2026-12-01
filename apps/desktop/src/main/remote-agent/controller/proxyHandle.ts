@@ -263,7 +263,7 @@ export interface RemoteAgentHandleController {
   onRequest(request: RemoteAgentReverseRequest): Promise<RemoteAgentReply> | null;
   onClosed(reason: string, message?: string, runId?: string): void;
   /** Supplier process disappeared; keep the local executor and let host recovery own the next send. */
-  onInterrupted(onUnsettled?: () => void): void;
+  onInterrupted(onUnsettled?: () => void, close?: { reason: string; runId: string }): void;
   /** Decide idle reclaim only after the owning Session consumes queued events. */
   onIdleReclaimed(onDrained: (unfinished: boolean) => void): void;
   hasActiveTurn(): boolean;
@@ -755,7 +755,7 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
         return [];
       });
     },
-    onInterrupted(onUnsettled) {
+    onInterrupted(onUnsettled, close) {
       if (disposed) return;
       const ownerOptions = sendOwnerOptions;
       const wasActive = activeTurn;
@@ -780,8 +780,9 @@ export function createRemoteAgentHandle(deps: RemoteHandleDeps): RemoteAgentHand
         if (sendOwnerOptions === ownerOptions) terminalEventDelivered = true;
         // Keep the iterator/executor live: the coordinator owns continuation.
         return [markSessionSendTerminal(ownerOptions, { type: 'error', source: started.agentKind, data: {
-          message: '[REMOTE_AGENT_UNAVAILABLE] The provider process stopped; reconnecting to the original conversation.',
+          message: '[REMOTE_AGENT_UNAVAILABLE] The remote run is no longer available. The next send can reconnect to the original conversation.',
           reason: 'remote_agent_restarted', isTerminal: true,
+          ...(close ? { remoteCloseReason: close.reason, remoteRunId: close.runId } : {}),
         } }), { type: 'done', source: started.agentKind, data: { reason: 'remote_agent_restarted' } }];
       });
     },

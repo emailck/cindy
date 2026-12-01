@@ -94,6 +94,16 @@ export function remoteAgentErrorFrom(error: unknown, fallbackCode = 'REMOTE_AGEN
   };
 }
 
+/** Prefer explicit refusals to the legacy generic share-unavailable envelope. */
+export function remoteAgentShareFailureCode(error: unknown): string | undefined {
+  const code = (error as { code?: unknown })?.code;
+  const message = error instanceof Error ? error.message : String(error);
+  const remote = /\[(REMOTE_AGENT_(?:SHARE_(?:PAUSED|REMOVED|REVOKED|UNAVAILABLE)|PROVIDER_NOT_ALLOWED))\]/.exec(message)?.[1];
+  if (remote && remote !== 'REMOTE_AGENT_SHARE_UNAVAILABLE') return remote;
+  if (typeof code === 'string' && /^(?:ACCESS_REVOKED|REMOTE_DISABLED|REMOTE_AGENT_(?:SHARE_(?:PAUSED|REMOVED|REVOKED|UNAVAILABLE)|PROVIDER_NOT_ALLOWED))$/.test(code)) return code;
+  return remote;
+}
+
 /** The executor no longer holds this task's in-memory delegation grant. */
 export function isSharedTaskAuthorizationDenied(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
@@ -311,15 +321,13 @@ export class RemoteAgentPoller {
       this.ensureAfterReturn();
       return;
     }
-    // A restarting share can briefly look revoked while its route is being restored.
-    // Only an established outage gets this grace; never bypass the owner or reset its deadline.
-    // remoteAgentInvoker may prefix a rejection with UNAVAILABLE while preserving
-    // the authoritative transport code on the Error, so check both.
-    const shareRefusal = (code: unknown) => code === 'ACCESS_REVOKED' || code === 'REMOTE_AGENT_SHARE_UNAVAILABLE';
-    const shareRefused = shareRefusal(remoteAgentErrorFrom(error).code) || shareRefusal((error as { code?: unknown })?.code);
-    if (shareRefused ? this.unreachableSince === null : !isRetryableLinkError(error)) {
+    const shareCode = remoteAgentShareFailureCode(error);
+    const temporaryShare = shareCode === 'REMOTE_AGENT_SHARE_UNAVAILABLE' || (shareCode === 'ACCESS_REVOKED'
+      && this.unreachableSince !== null && wanted.some(({ runId }) => this.entries.get(runId)?.run.recoverAuthorization));
+    if (shareCode ? !temporaryShare : !isRetryableLinkError(error)) {
       // 对方拒绝整个 poll(远程控制已关、版本不支持等)：涉及的任务都无法继续。
       const info = remoteAgentErrorFrom(error);
+      if (shareCode) { info.code = shareCode; info.message = `[${shareCode}] ${info.message}`; }
       for (const { runId } of wanted) {
         const entry = this.entries.get(runId);
         if (entry) this.lose(entry, 'read-failed', info);
@@ -339,7 +347,7 @@ export class RemoteAgentPoller {
       }
       return;
     }
-    if (shareRefused) {
+    if (temporaryShare) {
       for (const { runId } of wanted) {
         const run = this.entries.get(runId)?.run;
         if (!run?.recoverAuthorization || this.recoveringAuthorization.has(run)) continue;

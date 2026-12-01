@@ -6,7 +6,7 @@
 import type { ProviderShareLinkPreview, ProviderShareRequestState } from '@cindy/device-link';
 import type { Translate } from './i18n';
 import { CliError } from './profile';
-import { ShareError, type GuestShares } from './shares';
+import { classifyShareFailure, ShareError, type GuestShares } from './shares';
 
 export interface ReceivedDeps {
   shares: GuestShares;
@@ -22,10 +22,11 @@ const POLL_MS = 4_000;
 
 export function shareFailure(error: unknown): CliError {
   if (error instanceof CliError) return error;
-  if (error instanceof ShareError) {
+  const code = classifyShareFailure(error);
+  if (code) {
     const key = ({ INVALID_LINK: 'error.shareInvalidLink', OTHER_REGION: 'error.shareOtherRegion', NOT_FOUND: 'error.shareNotFound',
-      PAUSED: 'error.sharePaused', REMOVED: 'error.shareRemoved', UNAVAILABLE: 'error.shareUnavailable' } as const)[error.code];
-    return new CliError(`SHARE_${error.code}`, key);
+      PAUSED: 'error.sharePaused', REMOVED: 'error.shareRemoved', DISABLED: 'error.shareDisabled', UNAVAILABLE: 'error.shareUnavailable' } as const)[code];
+    return new CliError(`SHARE_${code}`, key);
   }
   return new CliError('SHARE_UNAVAILABLE', 'error.shareUnavailable');
 }
