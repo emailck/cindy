@@ -123,7 +123,7 @@ describe('Node provider host', () => {
     let reads = 0;
     const posts = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
-      if (init.method === 'POST') { posts(); return new Response(null, { status: header === 'seconds' ? 429 : 401 }); }
+      if (init.method === 'POST') { posts(); return new Response(null, { status: header === 'seconds' ? 429 : 500 }); }
       if (++reads === 2) {
         const value = header === 'seconds' ? '90' : new Date(Date.now() + 90_000).toUTCString();
         return new Response(null, { status: 429, headers: { 'Retry-After': value } });
@@ -165,6 +165,28 @@ describe('Node provider host', () => {
       await advance(7);
       expect(posts).toHaveBeenCalledOnce();
       expect(await guest('after-write-failure')).toMatchObject({ ok: true });
+    } finally { await h.host.stop(); vi.unstubAllGlobals(); await rm(h.dataDir, { recursive: true, force: true }); }
+  });
+
+  // Review fix for f981433075: a 401 means the share service did not run the write,
+  // so an owner command refreshes the token and retries once, as before the 429 change.
+  // Integration with fake HTTP; minimal input is one 401 then success on the write.
+  it('refreshes the token once and retries an owner write rejected with 401', async () => {
+    const [shareId, memberId] = [randomUUID(), randomUUID()];
+    const joinedAt = new Date().toISOString();
+    const roster = { shares: [{ shareId, providerId: 'anthropic', providerLabel: 'Test', hostDeviceId: 'host',
+      createdAt: joinedAt, requests: [], members: [{ memberId, displayName: 'Guest', avatarUrl: null, region: 'global', joinedAt, status: 'active' }] }] };
+    const writes: number[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
+      if (init.method !== 'POST') return Response.json(roster);
+      writes.push(writes.length ? 200 : 401);
+      return writes.at(-1) === 401 ? new Response(null, { status: 401 }) : Response.json({ memberId, status: 'paused' });
+    }));
+    const h = await shareHarness();
+    try {
+      await h.execute({ action: 'pause', id: memberId });
+      expect(writes).toEqual([401, 200]);
+      expect(h.auth.refresh).toHaveBeenCalledOnce();
     } finally { await h.host.stop(); vi.unstubAllGlobals(); await rm(h.dataDir, { recursive: true, force: true }); }
   });
 

@@ -335,7 +335,8 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
                 await response.body?.cancel().catch(() => undefined);
                 throw new ShareListRateLimitedError(retryAt);
               }
-              if (response.status === 401 && reading && attempt === 0 && current()) {
+              // A 401 means the service did not run the request, so writes may retry once too.
+              if (response.status === 401 && attempt === 0 && current()) {
                 await response.body?.cancel();
                 if (await options.auth.refresh()) continue;
               }
