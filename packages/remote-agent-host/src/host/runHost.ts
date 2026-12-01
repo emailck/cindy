@@ -2928,7 +2928,9 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     wholeController: boolean,
     directForgetId?: string,
     directCleanupEpoch?: number,
+    requireComplete = false,
   ): Promise<void> {
+    const strict = requireComplete || directForgetId !== undefined;
     const owned = [...runs.values()].filter(runMatch);
     await Promise.all(owned.map((run) => finishRun(run, 'access-revoked', 'navigation')));
     await Promise.all(owned.map((run) => disposeRun(run)));
@@ -2979,10 +2981,10 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
       ...directPaths,
       ...[...scopes].map((scope) => guestHomeFor(scope)),
     ];
-    await Promise.all(targets.map((target) => {
-      const removal = fsp.rm(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
-      return directForgetId ? removal : removal.catch(() => undefined);
-    }));
+    const removed = await Promise.allSettled(targets.map(target =>
+      fsp.rm(target, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })));
+    const failure = removed.find(target => target.status === 'rejected');
+    if (strict && failure) throw failure.reason;
     if (!records.length) return;
     // 接过这些受邀者任务的组内电脑(含启动失败、还没有原生会话 id 的)：先记成待通知再逐台通知，通知到才划掉，
     // 当时离线的之后再试——不能因为一次没通知到就丢了「要通知哪台」。
@@ -3008,7 +3010,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     } catch (error) {
       // 留着登记，下次清理重试。
       deps.log?.warn('remote agent transcript purge failed', { error: String(error) });
-      if (directForgetId) throw error;
+      if (strict) throw error;
       if (forgets) {
         await persistGuestIndex(map);
         void retryPendingForgets();
@@ -3036,11 +3038,11 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
         updates.set(digest, undefined);
       }
     }
-    // Legacy relay cleanup retains its existing best-effort publication. Direct
-    // cleanup keeps the old retryable record until the tombstone is on disk.
-    if (!directForgetId) applyGuestIndexUpdates(map, updates);
-    await persistGuestIndex(map, directForgetId !== undefined, directForgetId ? updates : undefined);
+    // Strict cleanup keeps the retryable record until the update is on disk.
+    if (!strict) applyGuestIndexUpdates(map, updates);
+    await persistGuestIndex(map, strict, strict ? updates : undefined);
     if (forgets) void retryPendingForgets();
+    if (requireComplete && forgets) throw new Error('Provider share relay cleanup is still pending');
   }
 
   let forgetRetryTimer: ReturnType<typeof setTimeout> | null = null;
@@ -3844,8 +3846,9 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
      * 受邀者的分享删除后：结束匹配控制端(同一成员的每台设备)的任务，删除它们的影子工作区与
      * 附件，以及本机 Agent 目录里它们的会话记录。
      */
-    async purgeControllers(match: (controller: string) => boolean): Promise<void> {
-      await purgeGuests((run) => match(run.controller), (record) => match(record.controller), true);
+    async purgeControllers(match: (controller: string) => boolean, requireComplete = false): Promise<void> {
+      await purgeGuests((run) => match(run.controller), (record) => match(record.controller), true,
+        undefined, undefined, requireComplete);
     },
     /** 有进行中任务的控制端(分享管理页显示「几个任务运行中」)。 */
     activeControllers(): string[] {

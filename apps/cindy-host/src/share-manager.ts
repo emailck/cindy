@@ -10,6 +10,7 @@ export function createShareManager(options: {
   request(path: string, body?: unknown, identity?: boolean): Promise<unknown>;
   ledger?: ProviderShareUsageStore; ownerScope?: string;
   server: string; notify(text: string): void;
+  retire?(match: (peer: string) => boolean): void;
   revoke(match: (peer: string) => boolean, purge: boolean): Promise<void>;
 }) {
   let shares: ProviderShareOwned[] = [];
@@ -18,6 +19,10 @@ export function createShareManager(options: {
   let mutationEpoch = 0;
   const known = new Set<string>();
   const blocked = new Set<string>();
+  const memberMatch = (shareId: string, memberId: string) => (peer: string) => {
+    const value = parseProviderSharePeer(peer);
+    return value?.role === 'guest' && value.shareId === shareId && value.memberId === memberId;
+  };
   const api = createProviderShareApi({ captureScope: () => ({ isCurrent: options.current }),
     request: (path, request) => {
       if (!request.isCurrent()) throw new Error('Account changed');
@@ -39,28 +44,42 @@ export function createShareManager(options: {
     inflight = (async () => {
       const next = (await api.listOwned()).filter(share => share.hostDeviceId === options.deviceId() && share.providerId === options.providerId);
       if (!options.current() || epoch !== mutationEpoch) throw new Error('Account or share state changed');
-      if (options.ledger) {
-        const pending = await options.ledger.reconcileMemberGenerations(options.ownerScope!, options.deviceId()!, next);
-        for (const member of pending) {
-          await options.revoke(peer => { const value = parseProviderSharePeer(peer); return value?.role === 'guest' && value.shareId === member.shareId && value.memberId === member.memberId; }, true);
-          if (!options.current() || epoch !== mutationEpoch) throw new Error('Account or share state changed');
-          await options.ledger.acknowledgeMemberCleanup(member);
-        }
-      }
-      // Revoke old admissions before allowing any replacement membership.
-      const previous = shares;
-      for (const share of previous) for (const member of share.members) {
+      const invalidated = [];
+      for (const share of shares) for (const member of share.members) {
         const updated = next.find(item => item.shareId === share.shareId)?.members.find(item => item.memberId === member.memberId);
-        if (!updated || updated.status !== 'active' || updated.joinedAt !== member.joinedAt) blocked.add(`${share.shareId}:${member.memberId}`);
+        const purge = !updated || updated.joinedAt !== member.joinedAt;
+        if (!purge && updated.status === 'active') continue;
+        const match = memberMatch(share.shareId, member.memberId);
+        blocked.add(`${share.shareId}:${member.memberId}`);
+        options.retire?.(match);
+        invalidated.push({ match, purge, shareId: share.shareId, memberId: member.memberId });
       }
-      for (const share of previous) for (const member of share.members) {
-        const updated = next.find(item => item.shareId === share.shareId)?.members.find(item => item.memberId === member.memberId);
-        if (!updated || updated.status !== 'active' || updated.joinedAt !== member.joinedAt) {
-          await options.revoke(peer => { const value = parseProviderSharePeer(peer); return value?.role === 'guest' && value.shareId === share.shareId && value.memberId === member.memberId; }, !updated || updated.joinedAt !== member.joinedAt);
+      const pending = options.ledger
+        ? await options.ledger.reconcileMemberGenerations(options.ownerScope!, options.deviceId()!, next) : [];
+      for (const member of pending) {
+        const match = memberMatch(member.shareId, member.memberId);
+        options.retire?.(match);
+        try { await options.revoke(match, true); }
+        catch {
+          // Keep the durable fence and try again on the next refresh. Other
+          // members can still use the new authoritative snapshot.
+          continue;
         }
+        if (!options.current() || epoch !== mutationEpoch) throw new Error('Account or share state changed');
+        await options.ledger!.acknowledgeMemberCleanup(member);
+      }
+      const cleanedByLedger = (shareId: string, memberId: string) => pending.some(member => member.shareId === shareId && member.memberId === memberId);
+      for (const member of invalidated) {
+        if (!cleanedByLedger(member.shareId, member.memberId)) await options.revoke(member.match, member.purge);
       }
       // On restart also remove deleted members' retained guest data.
-      await options.revoke(peer => { const value = parseProviderSharePeer(peer); return value?.role === 'guest' && !next.some(share => share.shareId === value.shareId && share.members.some(member => member.memberId === value.memberId)); }, true);
+      const orphaned = (peer: string) => {
+        const value = parseProviderSharePeer(peer);
+        return value?.role === 'guest' && !cleanedByLedger(value.shareId, value.memberId)
+          && !next.some(share => share.shareId === value.shareId && share.members.some(member => member.memberId === value.memberId));
+      };
+      options.retire?.(orphaned);
+      await options.revoke(orphaned, true);
       if (!options.current() || epoch !== mutationEpoch) throw new Error('Account or share state changed');
       shares = next; fetched = true; refreshedAt = performance.now(); blocked.clear();
       for (const share of shares) for (const request of share.requests) if (!known.has(request.requestId)) {
@@ -100,7 +119,12 @@ export function createShareManager(options: {
       if (command.action !== 'resume') {
         blocked.add(`${share.shareId}:${command.id}`);
         shares = shares.map(item => ({ ...item, members: item.members.flatMap(member => member.memberId !== command.id ? [member] : command.action === 'remove' ? [] : [{ ...member, status: 'paused' as const }]) }));
-        await options.revoke(peer => { const value = parseProviderSharePeer(peer); return value?.role === 'guest' && value.shareId === share.shareId && value.memberId === command.id; }, command.action === 'remove');
+        const match = memberMatch(share.shareId, command.id);
+        options.retire?.(match);
+        if (command.action === 'remove' && options.ledger) {
+          await options.ledger.reconcileMemberGenerations(options.ownerScope!, options.deviceId()!, shares);
+        }
+        await options.revoke(match, command.action === 'remove');
       }
     }
     if (inflight) await inflight.catch(() => undefined);

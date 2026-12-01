@@ -62,6 +62,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
   const stoppedPromise = new Promise<void>(resolve => { resolveStopped = resolve; });
   const ledger = createProviderShareUsageStore(path.join(context.dataDir, 'accounts', createHash('sha256').update(storageScope).digest('hex'), 'provider-share-usage.json'));
   const admitted = new Set<string>();
+  const guestGrants = new Map<string, object>();
   const current = () => active && options.auth.captureOwner() === owner;
   let shareManager: ReturnType<typeof createShareManager> | undefined;
   let stopControl: (() => Promise<void>) | undefined;
@@ -144,6 +145,17 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
     }).catch(() => undefined).finally(() => { authRecovery = undefined; });
   });
   const replies = new Map<string, { peer: string; id: string; result: InvokeResultPayload; expires: number }>();
+  function retireGuestLinks(match: (peer: string) => boolean): void {
+    for (const peer of guestGrants.keys()) {
+      if (!match(peer)) continue;
+      guestGrants.delete(peer);
+      admitted.delete(peer);
+      // CLI only accepts inbound guest links, so both directions of this
+      // scoped peer can be retired, including the reliable pending queue.
+      client.closeLink(peer, 'revoked');
+    }
+    for (const [key, pending] of replies) if (isScopedPeer(pending.peer) && match(pending.peer)) replies.delete(key);
+  }
   const reply = (peer: string, id: string, result: InvokeResultPayload) => {
     if (!current()) return;
     const key = `${peer}\0${id}`;
@@ -157,6 +169,8 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
     if (!frame.id) return;
     const peer = frame.src!;
     if (!authorized(peer)) { reply(peer, frame.id, { ok: false, error: { code: 'ACCESS_REVOKED', message: 'Remote access is unavailable.' } }); return; }
+    const grant = guestGrants.get(peer);
+    const mayReply = () => authorized(peer) && guestGrants.get(peer) === grant;
     const payload = frame.payload as InvokePayload;
     if (!payload || !channels.includes(payload.channel) || (payload.args !== undefined && !Array.isArray(payload.args))) {
       reply(peer, frame.id, { ok: false, error: { code: 'CHANNEL_NOT_ALLOWED', message: 'This channel is unavailable on this host.' } }); return;
@@ -169,7 +183,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
           if (args.length !== 1) throw new Error('Invalid quota request');
           const insight = await quota.insights(peer, args[0]);
           // Never put private insights in the generic retry/completion cache.
-          if (authorized(peer) && insight.isCurrent()) {
+          if (mayReply() && insight.isCurrent()) {
             try { client.sendInvokeResult(peer, frame.id, { ok: true, result: insight.result }); } catch { /* Caller retries with fresh authorization. */ }
           }
           return;
@@ -217,11 +231,13 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
           break;
         }
       }
-      if (authorized(peer)) reply(peer, frame.id, { ok: true, result: value });
+      if (mayReply()) reply(peer, frame.id, { ok: true, result: value });
     } catch (error) {
       // Only shared host's known protocol error marker may cross the boundary.
       const code = error instanceof Error ? /^\[(REMOTE_AGENT_[A-Z_]+)\]/.exec(error.message)?.[1] : undefined;
-      reply(peer, frame.id, { ok: false, error: { code: 'IPC_ERROR', message: code ? `[${code}] Remote Agent request failed.` : 'Remote Agent request failed.' } });
+      if (!isScopedPeer(peer) || mayReply()) {
+        reply(peer, frame.id, { ok: false, error: { code: 'IPC_ERROR', message: code ? `[${code}] Remote Agent request failed.` : 'Remote Agent request failed.' } });
+      }
     }
   }
   const off = wireAsyncInboundDispatch(client, async frame => {
@@ -229,6 +245,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
     if (isScopedPeer(frame.src)) {
       if (parseProviderSharePeer(frame.src)?.role !== 'guest' || !shareManager) return;
       if (!shareManager.access(frame.src)) await shareManager.refresh();
+      if (authorized(frame.src) && !guestGrants.has(frame.src)) guestGrants.set(frame.src, {});
     }
     if (frame.kind === 'link-open') {
       if (!authorized(frame.src) || (frame.payload as LinkOpenPayload)?.protocolVersion !== PROTOCOL_VERSION) return;
@@ -248,7 +265,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
     if (timer) clearInterval(timer);
     if (shareTimer) clearInterval(shareTimer);
     signal?.removeEventListener('abort', abort);
-    off(); offIssue(); admitted.clear(); replies.clear(); client.stop();
+    off(); offIssue(); admitted.clear(); guestGrants.clear(); replies.clear(); client.stop();
     const disposal = Promise.resolve(stopControl?.()).finally(() => host.dispose()).finally(() => provider.dispose()).finally(() => ledger.flush()).finally(() => diagnostics.flush()).finally(resolveStopped);
     stopped = disposal;
     return disposal;
@@ -298,7 +315,8 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
         shareManager = createShareManager({ ledger, ownerScope: storageScope, providerId: provider.id, providerName: provider.view(true).name,
           deviceId: () => client.getSelfDeviceId(), current, enabled: () => enabled && authenticated && accountReady,
           server: context.endpoints.deviceLinkApiBaseUrl, notify: context.output,
-          revoke: (match, purge) => purge ? host.purgeControllers(match) : host.abortControllers(match),
+          retire: retireGuestLinks,
+          revoke: (match, purge) => purge ? host.purgeControllers(match, true) : host.abortControllers(match),
           async request(path, body, identity) {
             for (let attempt = 0; attempt < 2; attempt++) {
               if (!current()) throw new Error('Account changed');

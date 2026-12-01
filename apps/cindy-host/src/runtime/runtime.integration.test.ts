@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import net from 'node:net';
 import { createServer } from 'node:http';
 import { createCodexShareBridge } from './codex-share';
+import * as shareControl from '../share-control';
 import { runShareControl, startShareControl } from '../share-control';
 /**
  * Test value: createCliHost uses the production DeviceLinkClient/RemoteAgentHost to return discovery
@@ -16,12 +17,13 @@ import { runShareControl, startShareControl } from '../share-control';
  * Measured time: single-worker standalone 16.72s wall / 320ms tests; the shared Maker module
  * graph takes 15.47s collection on this machine, so this real tunnel case stays integration tier.
  */
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 import { mkdir, mkdtemp, readFile, rm, writeFile, stat, symlink, link } from 'node:fs/promises';
+import fsp from 'node:fs/promises';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { PROVIDER_SHARE_RELAY_CAPABILITY, encodeReliableFrames, DeviceLinkClient, DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, PROTOCOL_VERSION, REMOTE_AGENT_CHANNEL, type Envelope, type WsLike, type RemoteAgentStreamItem, type RemoteAgentPollResult } from '@cindy/device-link';
+import { PROVIDER_SHARE_RELAY_CAPABILITY, providerShareGuestPeer, encodeReliableFrames, DeviceLinkClient, DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, PROTOCOL_VERSION, REMOTE_AGENT_CHANNEL, type Envelope, type WsLike, type RemoteAgentStreamItem, type RemoteAgentPollResult } from '@cindy/device-link';
 import type { StartSessionOptions, AgentSessionHandle } from '@cindy/maker-core';
 import { HOST_ENDPOINTS } from '../config';
 import { createCliHost } from './index';
@@ -64,7 +66,7 @@ class Socket implements WsLike {
 
 afterEach(() => { vi.useRealTimers(); });
 
-async function harness(startSession?: (options: StartSessionOptions) => Promise<AgentSessionHandle>, kind: 'claude-code' | 'codex' = 'claude-code', sharing = false, idleMinutes?: number) {
+async function harness(startSession?: (options: StartSessionOptions) => Promise<AgentSessionHandle>, kind: 'claude-code' | 'codex' = 'claude-code', sharing = false, idleMinutes?: number, prepareData?: (dir: string) => Promise<void>) {
   vi.useFakeTimers();
   let owner: string | null = 'account:incarnation-1';
   const config = { remoteAccessEnabled: true, permissionMode: 'full-access' as const, deviceName: 'test-host', idleMinutes };
@@ -77,8 +79,9 @@ async function harness(startSession?: (options: StartSessionOptions) => Promise<
     readQuota: vi.fn(async () => ({ state: 'ready', updatedAt: Date.now(), windows: [{ kind: 'week', label: null, remainingPercent: 72, resetsAt: Date.now() + 86400000, windowMinutes: 10080 }], balance: null })),
     agent: { capabilities: { availableModels: [] }, startSession: startSession ?? vi.fn(), forkSdkSession: vi.fn() },
   } as unknown as Awaited<ReturnType<typeof createClaudeProvider>>;
-  const dataDir = path.join(os.tmpdir(), `cindy-host-test-${randomUUID()}`);
-  if (sharing) await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  const dataDir = prepareData ? await mkdtemp(path.join(os.tmpdir(), 'cindy-host-test-')) : path.join(os.tmpdir(), `cindy-host-test-${randomUUID()}`);
+  if (sharing && !prepareData) await mkdir(dataDir, { recursive: true, mode: 0o700 });
+  await prepareData?.(dataDir);
   const host = await createCliHost({ dataDir, region: 'global', endpoints: HOST_ENDPOINTS,
     config, output, error: diagnostics }, { auth, createProvider: async () => provider, loadConfig: async () => config,
     createWebSocket: () => { const socket = new Socket(); sockets.push(socket); return socket; } });
@@ -90,7 +93,118 @@ async function harness(startSession?: (options: StartSessionOptions) => Promise<
   return { host, provider, sockets, output, diagnostics, auth, config, open, dataDir, setOwner: (next: string | null) => { owner = next; } };
 }
 
+async function shareHarness(prepareData?: (dir: string) => Promise<void>) {
+  let execute!: (command: shareControl.ShareCommand) => Promise<unknown>;
+  const control = vi.spyOn(shareControl, 'startShareControl').mockImplementation(async (_, run) => {
+    execute = run;
+    return async () => {};
+  });
+  // Only override feature gating: the control port above opens no socket,
+  // and all filesystem paths and I/O still use the actual test host OS.
+  const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+  Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
+  try {
+    const h = await harness(undefined, 'codex', true, undefined, prepareData);
+    return { ...h, execute };
+  } finally {
+    Object.defineProperty(process, 'platform', platform);
+    control.mockRestore();
+  }
+}
+
 describe('Node provider host', () => {
+  // b64ff801e8, integration: one failed deletion must preserve the guest index and
+  // admission fence. Existing approval tests do not exercise retained reliable replies.
+  it.each(['pause', 'remove'] as const)('retires a guest link on %s without affecting the other member', async action => {
+    const [shareId, memberId, otherId] = Array.from({ length: 3 }, () => randomUUID());
+    const peer = providerShareGuestPeer(shareId, memberId, 'guest');
+    const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+    const joinedAt = new Date().toISOString();
+    const person = { displayName: 'Guest', avatarUrl: null, region: 'global', joinedAt, status: 'active' };
+    const other = { ...person, memberId: otherId };
+    const member = { ...person, memberId };
+    let members = [member, other];
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.endsWith(`/${action}`)) {
+        members = action === 'pause' ? [{ ...member, status: 'paused' }, other] : [other];
+        return Response.json({ memberId, status: action === 'pause' ? 'paused' : 'removed' });
+      }
+      return Response.json({ shares: [{ shareId, providerId: 'anthropic', providerLabel: 'Test', hostDeviceId: 'host',
+        createdAt: joinedAt, requests: [], members }] });
+    }));
+    let index!: string;
+    let home!: string;
+    const h = await shareHarness(async dir => {
+      const root = path.join(dir, 'accounts', digest('global:account'), 'remote-agent');
+      index = path.join(root, 'guest-sessions.json');
+      home = path.join(root, 'guest-homes', digest(peer).slice(0, 16));
+      await mkdir(home, { recursive: true });
+      await writeFile(path.join(home, 'history'), 'old guest history');
+      await writeFile(index, JSON.stringify({ [digest(peer).slice(0, 32)]: { controller: peer, nativeIds: ['old-session'], hostSessionIds: [] } }));
+    });
+    const remove = fsp.rm;
+    let fail = action === 'remove';
+    let releaseRetry!: () => void;
+    const waitForRetry = new Promise<void>(resolve => { releaseRetry = resolve; });
+    let retryStarted!: () => void;
+    const retrying = new Promise<void>(resolve => { retryStarted = resolve; });
+    const io = vi.spyOn(fsp, 'rm').mockImplementation(async (target, options) => {
+      if (target === home && action === 'remove') {
+        if (fail) { fail = false; throw Object.assign(new Error('fixture locked'), { code: 'EBUSY' }); }
+        retryStarted();
+        await waitForRetry;
+      }
+      return remove(target, options);
+    });
+    try {
+      const socket = h.sockets[0];
+      const inbound = (target: Socket, kind: Envelope['kind'], id: string, payload: unknown, member = memberId) =>
+        target.push({ v: PROTOCOL_VERSION, kind, id, src: member === memberId ? 'guest' : 'neighbor', dst: 'host',
+          providerShare: { shareId, source: { role: 'guest', memberId: member }, target: { role: 'host' } }, payload });
+      const open = (target: Socket, id: string) => inbound(target, 'link-open', id, { controllerName: 'Guest', protocolVersion: PROTOCOL_VERSION,
+        appVersion: '1', capabilities: [DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT], transportStreamId: 'guest-stream', transportBaseSeq: 1 });
+      const list = { channel: 'maker:provider:list' };
+      open(socket, 'initial-link');
+      inbound(socket, 'invoke', 'old-reply', list);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(socket.result('old-reply')).toBeDefined(); // deliberately leave it unacknowledged
+      const command = h.execute({ action, id: memberId });
+      if (action === 'remove') await expect(command).rejects.toThrow('fixture locked');
+      else await expect(command).resolves.toEqual({ ok: true });
+      expect(JSON.parse(await readFile(index, 'utf8'))).toHaveProperty(digest(peer).slice(0, 32));
+      expect(await readFile(path.join(home, 'history'), 'utf8')).toBe('old guest history');
+      inbound(socket, 'invoke', 'other', list, otherId);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(socket.result('other')).toMatchObject({ ok: true });
+      expect(socket.sent).toContainEqual(expect.objectContaining({ kind: 'link-close', payload: { reason: 'revoked' } }));
+
+      socket.emit('close', 1006);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const reconnected = h.sockets.at(-1)!;
+      expect(reconnected).not.toBe(socket);
+      reconnected.ack();
+      members = [{ ...member, joinedAt: action === 'remove' ? new Date(Date.now() + 1).toISOString() : joinedAt }, other];
+      const refreshed = h.execute({ action: 'list' });
+      if (action === 'remove') {
+        await retrying;
+        inbound(reconnected, 'invoke', 'waiting-guest', list);
+        inbound(reconnected, 'invoke', 'neighbor-during-cleanup', list, otherId);
+        await vi.advanceTimersByTimeAsync(0);
+        expect(reconnected.result('waiting-guest')).toBeUndefined();
+        expect(reconnected.result('neighbor-during-cleanup')).toMatchObject({ ok: true });
+      }
+      releaseRetry();
+      await refreshed;
+      open(reconnected, 'new-link');
+      inbound(reconnected, 'invoke', 'new-reply', list);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(reconnected.result('new-reply')).toBeDefined();
+      expect(reconnected.result('old-reply')).toBeUndefined();
+      if (action === 'remove') await expect(stat(home)).rejects.toMatchObject({ code: 'ENOENT' });
+      else expect(await readFile(path.join(home, 'history'), 'utf8')).toBe('old guest history');
+    } finally { releaseRetry(); io.mockRestore(); await h.host.stop(); vi.unstubAllGlobals(); await rm(h.dataDir, { recursive: true, force: true }); }
+  });
+
   // 222de29d17, integration with fake relay: discovery succeeds locally but its first
   // result cannot be sent. Existing reconnect tests do not cover the host reply outbox.
   it('skips offline reply retries and expires the original reply after online backpressure', async () => {
