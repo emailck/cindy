@@ -22,7 +22,7 @@ export async function createCodexProvider(dataDir: string, logger: Logger, env: 
   const id = initialAuth.authSource === 'oauth' ? 'openai' : 'cli-codex';
   let models: CatalogModel[] = [];
   let sharing: Awaited<ReturnType<typeof createCodexShareBridge>> | undefined;
-  const guestAgents = new Set<CodexAgent>();
+  const guestReleases = new Set<() => Promise<void>>();
   const credentialHome = process.env.CODEX_HOME ?? path.join(homedir(), '.codex');
   let accountId: string | undefined;
   const readTokens = async () => {
@@ -47,8 +47,17 @@ export async function createCodexProvider(dataDir: string, logger: Logger, env: 
     if (!models.length) throw new Error('Codex returned no available models.');
   } catch (error) { await agent.dispose(); throw error; }
   const catalog = BUNDLED_CATALOG.providers.find(provider => provider.id === 'openai');
+  const createGuest = () => {
+    const guest = makeAgent();
+    let pending: Promise<void> | undefined;
+    const release = () => pending ??= guest.dispose({ throwOnShutdownFailure: true })
+      .then(() => { guestReleases.delete(release); })
+      .finally(() => { pending = undefined; });
+    guestReleases.add(release);
+    return { guest, release };
+  };
   return {
-    kind: 'codex' as const, id, agent: nativeCodexAgent(agent, () => { const guest = makeAgent(); guestAgents.add(guest); return { guest, release: async () => { guestAgents.delete(guest); await guest.dispose(); } }; }), modelIds: new Set(models.map(model => model.id)),
+    kind: 'codex' as const, id, agent: nativeCodexAgent(agent, createGuest), modelIds: new Set(models.map(model => model.id)),
     readQuota: async () => {
       if (initialAuth.authSource !== 'oauth') return emptyQuota('unsupported');
       await readTokens();
@@ -65,7 +74,12 @@ export async function createCodexProvider(dataDir: string, logger: Logger, env: 
       },
       bind: (input: Parameters<NonNullable<import('@cindy/remote-agent-host').RemoteAgentHostDeps['bindGuestProviderRoute']>>[0]) => sharing ? sharing.bind(input) : Promise.resolve(null),
     },
-    dispose: async () => { await agent.dispose(); await Promise.all([...guestAgents].map(guest => guest.dispose())); guestAgents.clear(); await sharing?.dispose(); },
+    async dispose() {
+      const results = await Promise.allSettled([agent.dispose(), ...[...guestReleases].map(release => release())]);
+      await sharing?.dispose();
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    },
     view(enabled: boolean) {
       return { id, name: initialAuth.authSource === 'oauth' ? catalog?.name ?? 'OpenAI' : 'Codex API', source: catalog?.source ?? 'local',
         agents: ['codex'], auth: { method: initialAuth.authSource === 'oauth' ? 'oauth' : 'api-key' }, models: { codex: models },
@@ -135,10 +149,19 @@ export function nativeCodexAgent(agent: Pick<CodexAgent, 'capabilities' | 'start
         const instance = createGuest();
         try {
           const handle = await instance.guest.startSession(options);
-          let closed = false;
-          return { ...handle, async close(...args: Parameters<typeof handle.close>) {
-            if (closed) return; closed = true;
-            try { await handle.close(...args); } finally { await instance.release(); }
+          let handleClosed = false;
+          let released = false;
+          let closing: Promise<void> | undefined;
+          return { ...handle, close(...args: Parameters<typeof handle.close>) {
+            if (released) return Promise.resolve();
+            return closing ??= Promise.resolve().then(async () => {
+              try {
+                if (!handleClosed) { await handle.close(...args); handleClosed = true; }
+              } finally {
+                await instance.release();
+                released = true;
+              }
+            }).finally(() => { closing = undefined; });
           } };
         } catch (error) { await instance.release(); throw error; }
       }

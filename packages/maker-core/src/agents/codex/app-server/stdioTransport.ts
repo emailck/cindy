@@ -70,8 +70,7 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
   let sqliteInitializationError = false;
   let nativeSqliteInitializationFailed = false;
-  let resolveExit!: () => void;
-  const exitPromise = new Promise<void>((resolve) => { resolveExit = resolve; });
+  let finishExitWait: (() => void) | undefined;
 
   const args = ['app-server', ...(opts.extraArgs ?? [])];
   const child: ChildProcessWithoutNullStreams = spawn(opts.binaryPath, args, {
@@ -164,7 +163,7 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
     exited = true;
     try { disposeProcessRegistration?.(); } catch { /* best-effort diagnostic cleanup */ }
     disposeProcessRegistration = undefined;
-    resolveExit();
+    finishExitWait?.();
   };
   const exitReason = () => `child exited (${exitSignal ? `signal=${exitSignal}` : `exit code=${exitCode ?? 'null'}`})`;
 
@@ -198,12 +197,13 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
     if (exited) return true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      await Promise.race([
-        exitPromise,
-        new Promise<void>((resolve) => { timer = setTimeout(resolve, timeoutMs); }),
-      ]);
+      await new Promise<void>((resolve) => {
+        finishExitWait = resolve;
+        timer = setTimeout(resolve, timeoutMs);
+      });
       return exited;
     } finally {
+      finishExitWait = undefined;
       if (timer) clearTimeout(timer);
     }
   };
@@ -262,21 +262,25 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
           if (!outputFinalized) finishOutput(reason, false);
           else fireClose(reason); // Synchronous cancellation from a final stderr/line callback.
         }
-        return exitPromise;
+        return Promise.resolve();
       }
       if (!closePromise) {
         // 先发布 Promise，再调用可能同步重入 close() 的监听器。
         closePromise = Promise.resolve().then(async () => {
           if (exited) return;
           // EOF 让 app-server 中止在飞 turn 并保存历史；不能紧跟 SIGTERM。
-          try { child.stdin.end(); } catch { /* signal fallback below */ }
+          if (!child.stdin.writableEnded) {
+            try { child.stdin.end(); } catch { /* signal fallback below */ }
+          }
           if (await waitForExit(opts.gracefulCloseMs ?? GRACEFUL_CLOSE_MS)) return;
           try { child.kill('SIGTERM'); } catch { /* still confirm exit */ }
           if (await waitForExit(opts.forceKillGraceMs ?? FORCE_KILL_GRACE_MS)) return;
           // #3699: 卡死进程仍需强杀，且不能在确认退出前释放 Host。
           try { child.kill('SIGKILL'); } catch { /* still confirm exit */ }
           if (await waitForExit(opts.killConfirmationMs ?? KILL_CONFIRMATION_MS)) return;
-          throw new Error('Codex app-server did not exit after SIGKILL');
+          throw new Error('Codex runtime cleanup failed: app-server exit was not confirmed after SIGKILL');
+        }).finally(() => {
+          closePromise = null;
         });
         fireClose(reason);
       }

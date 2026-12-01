@@ -15267,7 +15267,7 @@ assertRouteCurrent();
    * app.before-quit 调一次, 杀所有 codex app-server 子进程 (本地 spawn + 远端
    * SSH-bridged 各一份)。Windows 不会随父进程死, 必须显式收割。幂等。
    */
-  async dispose(): Promise<void> {
+  async dispose(options?: { throwOnShutdownFailure?: boolean }): Promise<void> {
     this.routeResolutionAbort.abort(new Error('Codex route selection cancelled by dispose'));
     this.routeResolutionAbort = new AbortController();
     this.deps.logger.error('codex dispose called', {
@@ -15332,12 +15332,14 @@ assertRouteCurrent();
     // codexHome 也跟着 host 走: 下次 ensureStarted() 会用新 server 的返回值重新填,
     // 防止用户中途切 CODEX_HOME (改 auth / 重登) 后这边还拿着老路径。
     this.codexHome = null;
-    if (retirements.length > 0) {
-      // 并发 shutdown — 互不依赖, 一起更快收完。失败不阻断其他。
-      await Promise.allSettled(retirements);
-    }
+    // Concurrent shutdowns settle independently; a strict owner needs exit proof.
+    const results = await Promise.allSettled(retirements);
     // dispose 完毕 → 重置 seq, 下次 createHost 重新从 1 开始计数 (logout/切账号场景)
     this.createHostSeqByKey.clear();
+    if (options?.throwOnShutdownFailure) {
+      const failure = results.find(result => result.status === 'rejected');
+      if (failure) throw failure.reason;
+    }
   }
 
   /**

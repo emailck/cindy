@@ -27,7 +27,7 @@ import { PROVIDER_SHARE_RELAY_CAPABILITY, providerShareGuestPeer, encodeReliable
 import type { StartSessionOptions, AgentSessionHandle } from '@cindy/maker-core';
 import { HOST_ENDPOINTS } from '../config';
 import { createCliHost } from './index';
-import { mapCodexModels, createNativeCodexAuth, createCodexProvider } from './codex';
+import { mapCodexModels, createNativeCodexAuth, createCodexProvider, nativeCodexAgent } from './codex';
 import type { CodexModelListItem } from '@cindy/maker-core';
 import { quietRuntimeLogger, mapClaudeModels, createNativeClaudeSharing, createClaudeProvider } from './claude';
 import { startupDiagnostics } from './startupDiagnostics';
@@ -113,6 +113,34 @@ async function shareHarness(prepareData?: (dir: string) => Promise<void>) {
 }
 
 describe('Node provider host', () => {
+  // 37847ba798: production CLI guest wrapper, fake agent only. Existing native
+  // cases close successfully and miss a timeout during the first release.
+  it.each(['handle', 'release'] as const)('retries the same Codex guest after %s cleanup fails', async failure => {
+    const handleClose = vi.fn(async () => {});
+    if (failure === 'handle') handleClose.mockRejectedValueOnce(new Error('fixture close timeout'));
+    const release = vi.fn(async () => {}).mockRejectedValueOnce(new Error('fixture exit not confirmed'));
+    const instance = { startSession: vi.fn(async () => ({ close: handleClose } as unknown as AgentSessionHandle)) };
+    const neighborClose = vi.fn(async () => {});
+    const neighborRelease = vi.fn(async () => {});
+    const neighbor = { startSession: vi.fn(async () => ({ close: neighborClose } as unknown as AgentSessionHandle)) };
+    const createGuest = vi.fn<NonNullable<Parameters<typeof nativeCodexAgent>[1]>>()
+      .mockReturnValueOnce({ guest: instance as unknown as import('@cindy/maker-core').CodexAgent, release })
+      .mockReturnValueOnce({ guest: neighbor as unknown as import('@cindy/maker-core').CodexAgent, release: neighborRelease });
+    const adapter = nativeCodexAgent({ capabilities: {} } as Parameters<typeof nativeCodexAgent>[0], createGuest);
+    const options = { deviceHosted: { guest: true } } as StartSessionOptions;
+    const guest = await adapter.startSession(options);
+    const other = await adapter.startSession(options);
+    await expect(guest.close()).rejects.toThrow('fixture exit not confirmed');
+    await Promise.all([guest.close(), guest.close()]);
+    expect(createGuest).toHaveBeenCalledTimes(2);
+    expect(instance.startSession).toHaveBeenCalledOnce();
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(handleClose).toHaveBeenCalledTimes(failure === 'handle' ? 2 : 1);
+    expect(neighborClose).not.toHaveBeenCalled();
+    expect(neighborRelease).not.toHaveBeenCalled();
+    await other.close();
+  });
+
   // b64ff801e8, integration: one failed deletion must preserve the guest index and
   // admission fence. Existing approval tests do not exercise retained reliable replies.
   it.each(['pause', 'remove'] as const)('retires a guest link on %s without affecting the other member', async action => {
