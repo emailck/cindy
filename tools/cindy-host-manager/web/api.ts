@@ -25,6 +25,10 @@ export interface Instance {
     cindy: "stored" | "missing" | "unknown";
     provider: "authenticated" | "missing" | "unknown";
   };
+  /** Set when authentication/accounts come from the node's saved summary (method and plan only). */
+  accountsCheckedAt?: string;
+  /** Client-only: accounts came from a check made in this page, so they outrank a saved summary. */
+  accountsLive?: boolean;
 }
 /** Read-only facts about a computer's Manager host (GET /api/host). */
 export interface HostInfo {

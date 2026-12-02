@@ -59,6 +59,8 @@ let failedCheckId = "";
 let created = false;
 let omitAuthentication = false;
 let accountSnapshots: Record<string, unknown> = {};
+// Saved login summary the node returns in the instance list (method and plan only).
+let listSummary: Record<string, unknown> | undefined;
 let includeOther = false;
 let authenticated = true;
 let savedProxyUrl: string | null = null;
@@ -75,6 +77,7 @@ beforeEach(() => {
   created = false;
   omitAuthentication = false;
   accountSnapshots = {};
+  listSummary = undefined;
   includeOther = false;
   authenticated = true;
   savedProxyUrl = null;
@@ -147,7 +150,7 @@ beforeEach(() => {
       } else if (path === "/api/instances")
         data = {
           instances: [
-            instance,
+            { ...instance, ...listSummary },
             ...(created
               ? [{ ...instance, id: "created", name: "Created CLI" }]
               : []),
@@ -691,6 +694,40 @@ it("lets a new instance test and save its own proxy without changing the default
   fireEvent.change(within(form).getByLabelText("Name"), { target: { value: "Custom CLI" } });
   fireEvent.submit(form);
   await waitFor(() => expect(calls.find(c => c.path === "/api/instances" && c.method === "POST")?.body).toMatchObject({ proxyMode: "custom", proxyUrl: "http://fixture.invalid:8080" }));
+});
+
+// Rule (saved login summaries), tier unit: the list shows the node's saved
+// method/plan summary and its age without opening the instance; a check made in
+// this page (with names) outranks the summary when the list refreshes.
+it("shows saved login summaries in the list and prefers a live check", async () => {
+  listSummary = {
+    authentication: { cindy: "stored", provider: "authenticated" },
+    accounts: {
+      cindy: { loginMethod: "cindy" },
+      provider: { loginMethod: "chatgpt", plan: "Pro" },
+    },
+    accountsCheckedAt: new Date(Date.now() - 3 * 3_600_000).toISOString(),
+  };
+  render(<App />);
+  let row = await screen.findByRole("button", { name: /My CLI/ });
+  await within(row).findByText("ChatGPT Pro");
+  expect(within(row).getByText("Checked 3 hours ago")).toBeTruthy();
+  accountSnapshots.test = {
+    cindy: { loginMethod: "cindy", displayName: "Live owner" },
+    provider: { loginMethod: "chatgpt", plan: "Plus", displayName: "live@example.test" },
+  };
+  fireEvent.click(row);
+  await screen.findByText("Live owner");
+  fireEvent.click(screen.getByRole("button", { name: /Back to instances/ }));
+  const reads = () =>
+    calls.filter((call) => call.path === "/api/instances" && call.method === "GET").length;
+  const before = reads();
+  fireEvent.click(await screen.findByRole("button", { name: /Refresh/ }));
+  await waitFor(() => expect(reads()).toBeGreaterThan(before));
+  row = await screen.findByRole("button", { name: /My CLI/ });
+  await within(row).findByText("ChatGPT Plus");
+  expect(within(row).getByText("live@example.test")).toBeTruthy();
+  expect(within(row).queryByText(/Checked/)).toBeNull();
 });
 
 // Regression, tier unit: the list row used to print provider.displayName, which for

@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { arch, cpus, freemem, hostname, networkInterfaces, release, totalmem, type } from 'node:os';
 import { Store, type InstanceRecord } from './store.js';
 import { DEFAULT_DIRECT_DOMAINS, gatewayAddress, normalizeDirectDomains } from './egress-gateway.js';
-import type { DockerRuntime, LoginRequest, ProxyTestResult, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
+import type { AccountIdentity, DockerRuntime, LoginRequest, ProxyTestResult, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
 export class ApiError extends Error {
     constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
@@ -30,7 +30,28 @@ export interface InstanceView extends InstanceRecord {
     state: RuntimeInspection['state'] | 'busy' | 'error';
     error?: string;
     authentication?: RuntimeInspection['authentication'];
+    accounts?: RuntimeInspection['accounts'];
+    /** When the saved login summary was last checked; absent when nothing is saved. */
+    accountsCheckedAt?: string;
     checks?: unknown;
+}
+/** Saved per instance: login state, method and plan only — never names, emails or organizations. */
+interface AccountSummary {
+    authentication: NonNullable<RuntimeInspection['authentication']>;
+    accounts: { cindy: AccountIdentity | null; provider: AccountIdentity | null };
+    checkedAt: string;
+}
+const ACCOUNT_KEY = (id: string) => `account-summary:${id}`;
+/** Background re-check after 3–5 hours (random per instance) so nodes and instances never align. */
+const accountRecheckDelay = () => 3 * 3_600_000 + Math.random() * 2 * 3_600_000;
+/** First background check after a restart: spread over 1–30 minutes. */
+const accountStartupDelay = () => 60_000 + Math.random() * 29 * 60_000;
+function summarize(identity: AccountIdentity | null | undefined): AccountIdentity | null {
+    if (!identity) return null;
+    const method = identity.loginMethod;
+    // API Key logins keep only the method; plan text there may come from the key's account.
+    return method === 'api-key' ? { loginMethod: method }
+        : { ...(method ? { loginMethod: method } : {}), ...(identity.plan ? { plan: identity.plan } : {}) };
 }
 export interface LoginOperation {
     id: string;
@@ -82,6 +103,11 @@ export function lanAddresses(interfaces = networkInterfaces()): string[] {
     return result.sort((a, b) => Number(a.includes(':')) - Number(b.includes(':'))).slice(0, 8);
 }
 export class ManagerService {
+    private accountTimer?: ReturnType<typeof setInterval>;
+    private accountRefreshing = false;
+    private nextAccountCheck = new Map<string, number>();
+    /** Bumped by every locked operation and login so a concurrent background check is discarded. */
+    private generations = new Map<string, number>();
     private egress?: { value: (ProxyTestResult & { checkedAt: string }) | null; at: number; failed: boolean };
     private egressRun?: Promise<void>;
     private busy = new Set<string>();
@@ -124,6 +150,7 @@ export class ManagerService {
         if (this.busy.has(id))
             throw new ApiError(409, 'INSTANCE_BUSY', 'An operation is already in progress.');
         this.busy.add(id);
+        this.bump(id);
         try {
             const result = await run(instance);
             this.errors.delete(id);
@@ -150,7 +177,9 @@ export class ManagerService {
         try {
             const status = await this.runtime.inspect(instance);
             const error = this.errors.get(id);
-            return { ...instance, ...status, ...(error ? { error } : {}) };
+            const saved = this.accountSummary(id);
+            return { ...instance, ...(saved ? { authentication: saved.authentication, accounts: saved.accounts, accountsCheckedAt: saved.checkedAt } : {}),
+                ...status, ...(error ? { error } : {}) };
         }
         catch {
             return { ...instance, state: 'error', error: 'Runtime inspection failed. Check the host configuration.' };
@@ -219,8 +248,63 @@ export class ManagerService {
             if (data.action === 'check')
                 check = await this.runtime.check(this.target(instance), this.proxy(instance));
         });
+        if (check?.authentication) this.saveAccountSummary(id, check);
         const view = await this.view(id);
         return check ? { ...view, ...check } : view;
+    }
+    private bump(id: string) { this.generations.set(id, (this.generations.get(id) ?? 0) + 1); }
+    private accountSummary(id: string): AccountSummary | undefined {
+        try { return this.store.secret<AccountSummary>(ACCOUNT_KEY(id)); }
+        catch { return undefined; }
+    }
+    private saveAccountSummary(id: string, check: RuntimeInspection) {
+        if (!check.authentication) return;
+        const summary: AccountSummary = {
+            authentication: check.authentication,
+            accounts: { cindy: summarize(check.accounts?.cindy), provider: summarize(check.accounts?.provider) },
+            checkedAt: new Date().toISOString(),
+        };
+        this.store.setSecret(ACCOUNT_KEY(id), summary);
+        this.nextAccountCheck.set(id, Date.now() + accountRecheckDelay());
+    }
+    /** Re-checks saved login summaries in the background, at most one instance per tick. */
+    startAccountRefresh(intervalMs = 60_000) {
+        if (this.accountTimer) return;
+        this.accountTimer = setInterval(() => void this.refreshDueAccount(), intervalMs);
+        this.accountTimer.unref();
+    }
+    stopAccountRefresh() { clearInterval(this.accountTimer); this.accountTimer = undefined; }
+    /** Checks one due, running, idle instance. Returns the checked instance id, if any. */
+    async refreshDueAccount(now = Date.now()): Promise<string | undefined> {
+        if (this.accountRefreshing) return undefined;
+        this.accountRefreshing = true;
+        try {
+            const instances = this.store.list();
+            for (const instance of instances) {
+                if (this.nextAccountCheck.has(instance.id)) continue;
+                const saved = this.accountSummary(instance.id);
+                const due = saved ? Date.parse(saved.checkedAt) + accountRecheckDelay() : 0;
+                // Overdue or never checked: spread over the next minutes instead of all at once.
+                this.nextAccountCheck.set(instance.id, due > now ? due : now + accountStartupDelay());
+            }
+            const open = new Set([...this.logins.values()].map(login => login.instanceId));
+            const due = instances.filter(instance => (this.nextAccountCheck.get(instance.id) ?? Infinity) <= now
+                && !this.busy.has(instance.id) && !open.has(instance.id));
+            if (!due.length) return undefined;
+            const instance = due[Math.floor(Math.random() * due.length)]!;
+            this.nextAccountCheck.set(instance.id, now + accountRecheckDelay());
+            const generation = this.generations.get(instance.id) ?? 0;
+            try {
+                // Same read-only check as the detail page, inside the running service; stopped instances keep their summary.
+                if ((await this.runtime.inspect(instance)).state !== 'running') return undefined;
+                const check = await this.runtime.check(this.target(instance), this.proxy(instance));
+                if ((this.generations.get(instance.id) ?? 0) !== generation || !this.store.instance(instance.id)) return undefined;
+                this.saveAccountSummary(instance.id, check);
+                return instance.id;
+            }
+            catch { return undefined; }
+        }
+        finally { this.accountRefreshing = false; }
     }
     /** Starts a background egress probe when stale (or when asked) and returns immediately. */
     hostInfo(refresh = false): HostInfo {
@@ -368,6 +452,9 @@ export class ManagerService {
         if (this.busy.has(id))
             throw new ApiError(409, 'INSTANCE_BUSY', 'An operation is already in progress.');
         this.busy.add(id);
+        this.bump(id);
+        // The account may change; the next check saves a fresh summary.
+        this.store.delete(ACCOUNT_KEY(id));
         let operation: LoginOperation | undefined;
         try {
             if ((await this.runtime.inspect(instance)).state === 'running')

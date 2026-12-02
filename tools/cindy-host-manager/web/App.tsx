@@ -37,15 +37,24 @@ function mergeInstance(
   incoming: Instance,
   verified = false,
 ): Instance {
-  const authentication =
-    incoming.authentication ?? (verified ? undefined : current?.authentication);
-  const accounts =
-    incoming.accounts === undefined && !verified
+  // A check made in this page outranks the node's saved summary (which omits names and emails).
+  const keepLive =
+    !verified &&
+    !!current?.accountsLive &&
+    incoming.accountsCheckedAt !== undefined;
+  const authentication = keepLive
+    ? current!.authentication
+    : (incoming.authentication ??
+      (verified ? undefined : current?.authentication));
+  const accounts = keepLive
+    ? current!.accounts
+    : incoming.accounts === undefined && !verified
       ? current?.accounts
       : incoming.accounts;
   return {
     ...current,
     ...incoming,
+    accountsLive: verified || keepLive || (!!current?.accountsLive && incoming.accounts === undefined),
     authentication,
     accounts: {
       cindy:
@@ -74,6 +83,20 @@ function providerSummary(item: Instance): { label: string; detail?: string } | n
   const label = [base, account?.plan].filter(Boolean).join(" ");
   if (label) return { label, detail: account?.displayName ?? account?.email };
   return account?.displayName ? { label: account.displayName } : null;
+}
+
+/** "3 hours ago" style text for a saved login summary. */
+function relativeTime(iso: string, locale: string): string {
+  const seconds = (Date.parse(iso) - Date.now()) / 1000;
+  const format = new Intl.RelativeTimeFormat(locale, { numeric: "auto" });
+  const units: [Intl.RelativeTimeFormatUnit, number][] = [
+    ["day", 86_400],
+    ["hour", 3_600],
+    ["minute", 60],
+  ];
+  for (const [unit, size] of units)
+    if (Math.abs(seconds) >= size) return format.format(Math.round(seconds / size), unit);
+  return format.format(0, "minute");
 }
 
 function stateDot(state: Instance["state"]): string {
@@ -974,6 +997,17 @@ export function App({
                         {item.accounts?.cindy?.displayName && (
                           <span className="row-account-detail">
                             {item.accounts.cindy.displayName}
+                          </span>
+                        )}
+                        {item.accountsCheckedAt && !item.accountsLive && (
+                          <span
+                            className="row-account-detail row-checked-at"
+                            title={new Date(item.accountsCheckedAt).toLocaleString()}
+                          >
+                            {t("checkedAgo").replace(
+                              "{time}",
+                              relativeTime(item.accountsCheckedAt, activeLocale),
+                            )}
                           </span>
                         )}
                       </div>

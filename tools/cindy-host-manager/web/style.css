@@ -2134,3 +2134,6 @@ th {
   height: 100%;
   background: var(--text-secondary);
 }
+.row-checked-at {
+  color: var(--text-tertiary);
+}

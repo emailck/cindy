@@ -119,10 +119,11 @@ async function main() {
     const app = createManagerServer({ auth, service, mode, hub, connector, origin, webDirectory: join(dirname(fileURLToPath(import.meta.url)), 'web') });
     await new Promise<void>((done, reject) => { app.server.once('error', reject); app.server.listen(port, host, done); });
     connector?.start();
+    service?.startAccountRefresh();
     process.stdout.write(`Cindy host manager (${mode}) listening at ${origin}\n`);
     let closing = false;
     const shutdown = () => { if (closing)
-        return; closing = true; void app.close().then(() => store.close()).catch(() => { process.stderr.write('Shutdown failed. Check managed login containers before restarting.\n'); process.exitCode = 1; }); };
+        return; closing = true; service?.stopAccountRefresh(); void app.close().then(() => store.close()).catch(() => { process.stderr.write('Shutdown failed. Check managed login containers before restarting.\n'); process.exitCode = 1; }); };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
 }
