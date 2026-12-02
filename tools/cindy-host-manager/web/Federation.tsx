@@ -29,8 +29,41 @@ function placeText(egress: NonNullable<HostInfo["egress"]>) {
 }
 const hostInfo = (host: HostState | undefined) =>
   host && typeof host === "object" ? host : undefined;
-const memoryText = (host: HostInfo, t: T) =>
-  `${host.cpus} ${t("cpuCores")} · ${Math.round((host.memoryBytes / 1024 ** 3) * 10) / 10} GB ${t("memory")}`;
+const gb = (bytes: number) => Math.round((bytes / 1024 ** 3) * 10) / 10;
+/** Share of memory in use, or undefined for nodes that predate the usage field. */
+const memoryUsedPercent = (host: HostInfo) =>
+  host.memoryAvailableBytes === undefined || !host.memoryBytes
+    ? undefined
+    : Math.min(
+        100,
+        Math.max(
+          0,
+          Math.round(
+            ((host.memoryBytes - host.memoryAvailableBytes) / host.memoryBytes) * 100,
+          ),
+        ),
+      );
+const memoryText = (host: HostInfo, t: T) => {
+  const pct = memoryUsedPercent(host);
+  const memory =
+    pct === undefined
+      ? `${gb(host.memoryBytes)} GB ${t("memory")}`
+      : fill(t("memoryUsage"), {
+          used: gb(host.memoryBytes - host.memoryAvailableBytes!),
+          total: gb(host.memoryBytes),
+          pct,
+        });
+  return `${host.cpus} ${t("cpuCores")} · ${memory}`;
+};
+function MemoryBar({ host }: { host: HostInfo }) {
+  const pct = memoryUsedPercent(host);
+  if (pct === undefined) return null;
+  return (
+    <span className="memory-bar" aria-hidden="true">
+      <span style={{ width: `${pct}%` }} />
+    </span>
+  );
+}
 const failedState = (state: Instance["state"]) =>
   state === "error" || state === "missing";
 
@@ -626,7 +659,13 @@ export function Federation({
                 host.addresses[0],
               )}
               {cell("system", <span>{`${host.os} · ${host.arch}`}</span>)}
-              {cell("hardware", <span>{memoryText(host, t)}</span>)}
+              {cell(
+                "hardware",
+                <span className="memory-cell">
+                  <span>{memoryText(host, t)}</span>
+                  <MemoryBar host={host} />
+                </span>,
+              )}
             </div>
           )}
           {!node.online && (

@@ -407,6 +407,8 @@ describe('host manager production HTTP and login security', () => {
         expect(first.status).toBe(200);
         expect(typeof first.body.hostname).toBe('string');
         expect(Array.isArray(first.body.addresses)).toBe(true);
+        expect(first.body.memoryAvailableBytes).toBeGreaterThanOrEqual(0);
+        expect(first.body.memoryAvailableBytes).toBeLessThanOrEqual(first.body.memoryBytes);
         expect(first.body).toMatchObject({ egress: null, egressChecking: true });
         await vi.waitFor(async () => expect((await f.call('GET', '/api/host', undefined, h)).body.egress)
             .toMatchObject({ ip: '203.0.113.7', country: 'Fixture', region: 'Region', city: 'City' }));

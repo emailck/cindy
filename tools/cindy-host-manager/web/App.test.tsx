@@ -856,6 +856,7 @@ function centralFixture() {
             arch: "x64",
             cpus: 8,
             memoryBytes: 16 * 1024 ** 3,
+            memoryAvailableBytes: 4 * 1024 ** 3,
             addresses: ["192.0.2.10"],
             egress: {
               ip: "198.51.100.20",
@@ -1030,6 +1031,9 @@ it("shows each computer's IP and location and degrades for older Managers", asyn
     within(cards[0]).getByText("Fixture City · Fixture Region · Fixture Country"),
   ).toBeTruthy();
   expect(within(cards[0]).getByText("192.0.2.10")).toBeTruthy();
+  expect(
+    within(cards[0]).getByText("8 cores · 12 / 16 GB memory (75%)"),
+  ).toBeTruthy();
   await within(cards[1]).findByText(/Update this node's Manager/);
   fireEvent.click(
     within(cards[0]).getByRole("button", { name: "Manage node" }),

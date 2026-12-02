@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { arch, cpus, hostname, networkInterfaces, release, totalmem, type } from 'node:os';
+import { arch, cpus, freemem, hostname, networkInterfaces, release, totalmem, type } from 'node:os';
 import { Store, type InstanceRecord } from './store.js';
 import { DEFAULT_DIRECT_DOMAINS, gatewayAddress, normalizeDirectDomains } from './egress-gateway.js';
 import type { DockerRuntime, LoginRequest, ProxyTestResult, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
@@ -55,6 +55,8 @@ export interface HostInfo {
     arch: string;
     cpus: number;
     memoryBytes: number;
+    /** Memory available to new processes right now (Linux MemAvailable). */
+    memoryAvailableBytes: number;
     /** Non-loopback LAN addresses of physical-looking interfaces; container bridges are skipped. */
     addresses: string[];
     /** Public egress seen by a disposable direct container; refreshed at most every 30 minutes. */
@@ -232,7 +234,7 @@ export class ManagerService {
         }
         return {
             hostname: hostname().slice(0, 100), os: `${type()} ${release()}`.slice(0, 100), arch: arch(),
-            cpus: cpus().length, memoryBytes: totalmem(), addresses: lanAddresses(),
+            cpus: cpus().length, memoryBytes: totalmem(), memoryAvailableBytes: freemem(), addresses: lanAddresses(),
             egress: this.egress?.value ?? null, egressChecking: !!this.egressRun, egressFailed: !!this.egress?.failed,
         };
     }

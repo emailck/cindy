@@ -33,6 +33,8 @@ export interface HostInfo {
   arch: string;
   cpus: number;
   memoryBytes: number;
+  /** Absent on nodes updated before memory usage was reported. */
+  memoryAvailableBytes?: number;
   addresses: string[];
   egress: {
     ip: string;
