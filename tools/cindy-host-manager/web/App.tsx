@@ -1,4 +1,5 @@
 import { Federation } from "./Federation";
+import { AgentMark } from "./AgentMark";
 import { ProxyFields, proxyFormData } from "./ProxyFields";
 import { NetworksPanel } from "./Networks";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
@@ -55,6 +56,24 @@ function mergeInstance(
           : null,
     },
   };
+}
+
+const PROVIDER_LOGIN: Record<string, string> = {
+  chatgpt: "ChatGPT",
+  claude: "Claude",
+  "api-key": "API Key",
+  cindy: "Cindy",
+};
+/** List-row provider summary. API Key logins show only the method (never key, fragment or plan). */
+function providerSummary(item: Instance): { label: string; detail?: string } | null {
+  if (item.authentication?.provider !== "authenticated") return null;
+  const account = item.accounts?.provider;
+  const method = account?.loginMethod;
+  if (method === "api-key") return { label: PROVIDER_LOGIN[method] };
+  const base = method ? PROVIDER_LOGIN[method] : undefined;
+  const label = [base, account?.plan].filter(Boolean).join(" ");
+  if (label) return { label, detail: account?.displayName ?? account?.email };
+  return account?.displayName ? { label: account.displayName } : null;
 }
 
 function stateDot(state: Instance["state"]): string {
@@ -479,9 +498,49 @@ export function App({
     return hay.includes(q);
   });
 
+  // Central mode moves these into the node rail; standalone keeps the top header.
+  const fleetShell = !boundApi && !!auth && mode === "central";
+  const accountControls = (
+    <>
+      <label className="compact">
+        <span>{t("language")}</span>
+        <select
+          value={locale}
+          onChange={(event) => setLocale(event.target.value as Locale)}
+        >
+          <option value="en">English</option>
+          <option value="zh-CN">简体中文</option>
+        </select>
+      </label>
+      <label className="compact">
+        <span>{t("theme")}</span>
+        <select value={theme} onChange={(event) => setTheme(event.target.value)}>
+          <option value="light">{t("light")}</option>
+          <option value="dark">{t("dark")}</option>
+        </select>
+      </label>
+      {auth && (
+        <button
+          disabled={pending}
+          onClick={() =>
+            void run(async () => {
+              clearSensitive();
+              await api.request("/session", "DELETE");
+              setAuth(false);
+              setInstances([]);
+              setSettings(undefined);
+            })
+          }
+        >
+          {t("signOut")}
+        </button>
+      )}
+    </>
+  );
+
   return (
     <>
-      {!boundApi && (
+      {!boundApi && !fleetShell && (
         <header className="app-header">
           <div className="app-brand">
             <div className="app-logo" aria-hidden="true">
@@ -489,51 +548,17 @@ export function App({
             </div>
             <div>
               <h1>{t("title")}</h1>
-              <p>{t(mode === "central" ? "centralSubtitle" : "subtitle")}</p>
+              {mode !== "central" && <p>{t("subtitle")}</p>}
             </div>
           </div>
-          <div className="header-controls">
-            <label className="compact">
-              <span>{t("language")}</span>
-              <select
-                value={locale}
-                onChange={(event) => setLocale(event.target.value as Locale)}
-              >
-                <option value="en">English</option>
-                <option value="zh-CN">简体中文</option>
-              </select>
-            </label>
-            <label className="compact">
-              <span>{t("theme")}</span>
-              <select
-                value={theme}
-                onChange={(event) => setTheme(event.target.value)}
-              >
-                <option value="light">{t("light")}</option>
-                <option value="dark">{t("dark")}</option>
-              </select>
-            </label>
-            {auth && (
-              <button
-                disabled={pending}
-                onClick={() =>
-                  void run(async () => {
-                    clearSensitive();
-                    await api.request("/session", "DELETE");
-                    setAuth(false);
-                    setInstances([]);
-                    setSettings(undefined);
-                  })
-                }
-              >
-                {t("signOut")}
-              </button>
-            )}
-          </div>
+          <div className="header-controls">{accountControls}</div>
         </header>
       )}
 
-      <div className="feedback toast-layer" aria-live="polite">
+      <div
+        className={`feedback toast-layer${fleetShell ? " fleet" : ""}`}
+        aria-live="polite"
+      >
         {pending && (
           <span className="toast-pill" role="status">
             <span className="toast-dot pending" />
@@ -603,6 +628,7 @@ export function App({
             setAuth(false);
             setError(t("sessionExpired"));
           }}
+          railFooter={<div className="rail-controls">{accountControls}</div>}
           renderManager={(nodeApi) => (
             <App
               boundApi={nodeApi}
@@ -856,11 +882,11 @@ export function App({
           <section className="instance-table-card">
             <div className="instance-list-head">
               <div>
-                {t("name")} / {t("engine")} / {t("proxy")}
+                {t("name")} / {t("proxy")}
               </div>
+              <div>{t("provider")}</div>
               <div>{t("instances")}</div>
               <div>{t("cindy")}</div>
-              <div>{t("provider")}</div>
               <div className="align-right">{t("manageDetail")}</div>
             </div>
             {instances.length === 0 ? (
@@ -874,6 +900,7 @@ export function App({
                   const provState = item.authentication?.provider;
                   const engineLabel =
                     item.engine === "codex" ? "Codex" : "Claude Code";
+                  const provider = providerSummary(item);
                   const proxyLabel =
                     item.proxyMode === "none"
                       ? t("none")
@@ -892,12 +919,38 @@ export function App({
                       <div className="row-col-main">
                         <div className="row-name-line">
                           <strong className="row-name">{item.name}</strong>
-                          <span className="badge subtle">{engineLabel}</span>
                         </div>
                         <span className="row-subline">{proxyLabel}</span>
                         {item.error && (
                           <span className="row-error-hint">⚠ {item.error}</span>
                         )}
+                      </div>
+
+                      <div className="row-provider-cell" title={engineLabel}>
+                        <AgentMark engine={item.engine} size={18} />
+                        <span className="visually-hidden">{engineLabel}</span>
+                        <span className="row-provider-text">
+                          {provider ? (
+                            <>
+                              <span className="row-provider-label">
+                                {provider.label}
+                              </span>
+                              {provider.detail && (
+                                <span className="row-account-detail">
+                                  {provider.detail}
+                                </span>
+                              )}
+                            </>
+                          ) : (
+                            <span className="row-provider-label muted">
+                              {t(
+                                provState === "missing"
+                                  ? "authMissing"
+                                  : (provState ?? "unknown"),
+                              )}
+                            </span>
+                          )}
+                        </span>
                       </div>
 
                       <div>
@@ -925,23 +978,6 @@ export function App({
                         )}
                       </div>
 
-                      <div className="row-account-cell">
-                        <span className="row-account-status">
-                          <span
-                            className={`dot ${provState === "authenticated" ? "ok" : provState === "missing" ? "warn" : ""}`}
-                          />
-                          {t(
-                            provState === "missing"
-                              ? "authMissing"
-                              : (provState ?? "unknown"),
-                          )}
-                        </span>
-                        {item.accounts?.provider?.displayName && (
-                          <span className="row-account-detail">
-                            {item.accounts.provider.displayName}
-                          </span>
-                        )}
-                      </div>
 
                       <div className="row-actions-cell">
                         <span className="row-enter-pill">

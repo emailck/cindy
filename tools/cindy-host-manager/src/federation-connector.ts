@@ -145,6 +145,8 @@ export class FederationConnector {
     private dispatch(method: string, path: string, body: unknown, owner: string): () => Promise<RpcResult> {
         const service = this.options.service;
         if (path === '/api/settings' && method === 'GET') return async () => ({ status: 200, body: service.settings() });
+        if (path === '/api/host' && method === 'GET') return async () => ({ status: 200, body: service.hostInfo() });
+        if (path === '/api/host/egress' && method === 'POST') return async () => ({ status: 200, body: service.hostInfo(true) });
         if (path === '/api/settings' && method === 'PUT') return async () => ({ status: 200, body: service.updateSettings(body) });
         if (path === '/api/proxy/test' && method === 'POST') return async () => ({ status: 200, body: await service.testProxy(body) });
         if (path === '/api/networks' && method === 'GET') return async () => ({ status: 200, body: { networks: await service.listNetworks() } });

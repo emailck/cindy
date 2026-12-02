@@ -159,6 +159,14 @@ export function createManagerServer({ service, auth, origin, webDirectory, mode 
                 json(res, 200, service.settings());
                 return;
             }
+            if (path === '/api/host' && method === 'GET') {
+                json(res, 200, service.hostInfo());
+                return;
+            }
+            if (path === '/api/host/egress' && method === 'POST') {
+                json(res, 200, service.hostInfo(true));
+                return;
+            }
             if (path === '/api/settings' && method === 'PUT') {
                 json(res, 200, service.updateSettings(await body(req)));
                 return;

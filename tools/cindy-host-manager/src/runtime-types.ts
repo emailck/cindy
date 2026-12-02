@@ -39,7 +39,8 @@ export type ProbeKind = 'hello' | 'usage';
 export interface ProxyTestResult { ip: string; country: string; region: string; city: string }
 export type NetworkState = 'running' | 'stopped' | 'missing';
 export interface DockerRuntime {
-  testProxy(proxy: RuntimeProxy): Promise<ProxyTestResult>;
+  /** `null` probes this computer's own direct egress. */
+  testProxy(proxy: RuntimeProxy | null): Promise<ProxyTestResult>;
   /** First 172.30.N.0/24 not used by Docker or by the given subnets. */
   allocateSubnet(used: string[]): Promise<string>;
   /** Create or update the Docker network and its gateway; idempotent, recreates the gateway on config drift. */

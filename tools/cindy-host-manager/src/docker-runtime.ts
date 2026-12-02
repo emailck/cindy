@@ -85,7 +85,7 @@ export class DockerRuntimeAdapter implements DockerRuntime {
     this.docker = options.docker ?? new Docker({ socketPath: options.socketPath ?? '/var/run/docker.sock' });
     this.stopTimeoutMs = options.stopTimeoutMs ?? 30_000;
   }
-  async testProxy(proxy: RuntimeProxy) {
+  async testProxy(proxy: RuntimeProxy | null) {
     const env = runtimeEnvironment({ id: randomUUID(), engine: 'claude-code' }, proxy)
       .filter(value => /^(HTTPS_PROXY|https_proxy)=/.test(value));
     return this.probeExit({

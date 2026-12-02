@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
+import { arch, cpus, hostname, networkInterfaces, release, totalmem, type } from 'node:os';
 import { Store, type InstanceRecord } from './store.js';
 import { DEFAULT_DIRECT_DOMAINS, gatewayAddress, normalizeDirectDomains } from './egress-gateway.js';
-import type { DockerRuntime, LoginRequest, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
+import type { DockerRuntime, LoginRequest, ProxyTestResult, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
 export class ApiError extends Error {
     constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
@@ -47,7 +48,40 @@ export interface LoginOperation {
     released: boolean;
     cancellation?: Promise<void>;
 }
+/** Read-only facts about the computer running this Manager, for the central fleet page. */
+export interface HostInfo {
+    hostname: string;
+    os: string;
+    arch: string;
+    cpus: number;
+    memoryBytes: number;
+    /** Non-loopback LAN addresses of physical-looking interfaces; container bridges are skipped. */
+    addresses: string[];
+    /** Public egress seen by a disposable direct container; refreshed at most every 30 minutes. */
+    egress: (ProxyTestResult & { checkedAt: string }) | null;
+    egressChecking: boolean;
+    egressFailed: boolean;
+}
+const EGRESS_TTL_MS = 30 * 60_000;
+const EGRESS_RETRY_MS = 5 * 60_000;
+const VIRTUAL_INTERFACE = /^(docker|br-|veth|virbr|cni|flannel|cali|vxlan|tun|tap|lo|vethernet|vmware|vmnet|virtualbox|utun)/i;
+// 198.18.0.0/15 is the benchmark range TUN proxies use for fake IPs; never a LAN address.
+const FAKE_IP = /^198\.1[89]\./;
+export function lanAddresses(interfaces = networkInterfaces()): string[] {
+    const result: string[] = [];
+    for (const [name, entries] of Object.entries(interfaces)) {
+        if (VIRTUAL_INTERFACE.test(name)) continue;
+        for (const entry of entries ?? []) {
+            if (entry.internal || FAKE_IP.test(entry.address) || (entry.family === 'IPv6' && /^fe80:/i.test(entry.address))) continue;
+            result.push(entry.address);
+        }
+    }
+    // IPv4 first; bound so a host with many interfaces cannot bloat the fleet page.
+    return result.sort((a, b) => Number(a.includes(':')) - Number(b.includes(':'))).slice(0, 8);
+}
 export class ManagerService {
+    private egress?: { value: (ProxyTestResult & { checkedAt: string }) | null; at: number; failed: boolean };
+    private egressRun?: Promise<void>;
     private busy = new Set<string>();
     private errors = new Map<string, string>();
     readonly logins = new Map<string, LoginOperation>();
@@ -185,6 +219,22 @@ export class ManagerService {
         });
         const view = await this.view(id);
         return check ? { ...view, ...check } : view;
+    }
+    /** Starts a background egress probe when stale (or when asked) and returns immediately. */
+    hostInfo(refresh = false): HostInfo {
+        const age = this.egress ? Date.now() - this.egress.at : Infinity;
+        const stale = age > (this.egress?.failed ? EGRESS_RETRY_MS : EGRESS_TTL_MS);
+        if ((refresh || stale) && !this.egressRun) {
+            this.egressRun = this.runtime.testProxy(null).then(
+                value => { this.egress = { value: { ...value, checkedAt: new Date().toISOString() }, at: Date.now(), failed: false }; },
+                () => { this.egress = { value: this.egress?.value ?? null, at: Date.now(), failed: true }; },
+            ).finally(() => { this.egressRun = undefined; });
+        }
+        return {
+            hostname: hostname().slice(0, 100), os: `${type()} ${release()}`.slice(0, 100), arch: arch(),
+            cpus: cpus().length, memoryBytes: totalmem(), addresses: lanAddresses(),
+            egress: this.egress?.value ?? null, egressChecking: !!this.egressRun, egressFailed: !!this.egress?.failed,
+        };
     }
     settings() { const proxy = this.store.proxy(); return { image: this.image, proxyConfigured: !!proxy, proxyUrl: proxy?.url ?? null, gatewayImage: this.gatewayImage ?? null }; }
     // ---------- forced-egress networks ----------

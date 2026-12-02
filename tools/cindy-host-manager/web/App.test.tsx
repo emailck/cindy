@@ -249,6 +249,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
 });
 async function openInstance() {
   render(<App />);
@@ -692,6 +693,27 @@ it("lets a new instance test and save its own proxy without changing the default
   await waitFor(() => expect(calls.find(c => c.path === "/api/instances" && c.method === "POST")?.body).toMatchObject({ proxyMode: "custom", proxyUrl: "http://fixture.invalid:8080" }));
 });
 
+// Regression, tier unit: the list row used to print provider.displayName, which for
+// an API Key login is the masked key. Minimal input: API Key account checked in the
+// detail page, then back to the list. The row must show only the login method.
+it("keeps API Key accounts masked in the instance list", async () => {
+  accountSnapshots.test = {
+    cindy: null,
+    provider: {
+      loginMethod: "api-key",
+      displayName: "synthetic-masked-key",
+      plan: "synthetic-key-plan",
+    },
+  };
+  await openInstance();
+  await screen.findByText("API Key");
+  fireEvent.click(screen.getByRole("button", { name: /Back to instances/ }));
+  const row = await screen.findByRole("button", { name: /My CLI/ });
+  expect(within(row).getByText("API Key")).toBeTruthy();
+  expect(row.textContent).not.toContain("synthetic-masked-key");
+  expect(row.textContent).not.toContain("synthetic-key-plan");
+});
+
 // Regression: choosing the default gave no explanation of which address was used
 // or that none had been saved. Cover observable feedback on the real creation form.
 it.each([null, "http://saved-proxy.invalid:8080"])("shows the selected default %s and the test outcome", async (url) => {
@@ -820,6 +842,31 @@ function centralFixture() {
         if (route === "/instances" && node === "alpha" && failAlphaInventory)
           return { ok: false, status: 503, json: async () => ({ error: { code: "NODE_OFFLINE" } }) };
         if (route === "/instances") data = { instances: [base(node)] };
+        // Beta runs an older Manager without host facts.
+        else if (route.startsWith("/host") && node === "beta")
+          return {
+            ok: false,
+            status: 404,
+            json: async () => ({ error: { code: "NOT_FOUND", message: "" } }),
+          };
+        else if (route === "/host" || route === "/host/egress")
+          data = {
+            hostname: "alpha-host",
+            os: "Linux 6.8",
+            arch: "x64",
+            cpus: 8,
+            memoryBytes: 16 * 1024 ** 3,
+            addresses: ["192.0.2.10"],
+            egress: {
+              ip: "198.51.100.20",
+              country: "Fixture Country",
+              region: "Fixture Region",
+              city: "Fixture City",
+              checkedAt: "2026-01-01T00:00:00.000Z",
+            },
+            egressChecking: route === "/host/egress",
+            egressFailed: false,
+          };
         else if (route === "/settings")
           data = { image: "fake", proxyConfigured: false, proxyUrl: null };
         else if (route.endsWith("/actions")) {
@@ -870,13 +917,16 @@ it("binds real account and Proxy pages using central CSRF despite a peer invento
   render(<App />);
   await screen.findByText("Instance overview unavailable. Refresh to check again.");
   const management = await screen.findAllByRole("button", {
-    name: "Manage computer",
+    name: "Manage node",
   });
   fireEvent.click(management[1]);
   const manager = screen.getByRole("region", {
-    name: "Manage computer · Beta computer",
+    name: "Manage node · Beta computer",
   });
   await within(manager).findByText("beta instance");
+  // Management replaces the card overview instead of expanding below it.
+  expect(location.hash).toBe("#/machines/beta");
+  expect(screen.queryByRole("button", { name: "Revoke access" })).toBeNull();
   const proxy = within(manager).getByLabelText("Default Proxy URL");
   fireEvent.change(proxy, { target: { value: "http://fixture.invalid:8080" } });
   fireEvent.click(
@@ -912,6 +962,16 @@ it("binds real account and Proxy pages using central CSRF despite a peer invento
     path: "/api/federation/nodes/beta/api/instances/test/actions",
     csrf: "fake-central-csrf",
   });
+  fireEvent.click(screen.getByRole("button", { name: /All nodes/ }));
+  await waitFor(() =>
+    expect(
+      screen.queryByRole("region", { name: "Manage node · Beta computer" }),
+    ).toBeNull(),
+  );
+  await waitFor(() => expect(location.hash).toBe(""));
+  expect(
+    screen.getAllByRole("button", { name: "Manage node" }),
+  ).toHaveLength(2);
 });
 
 it("discards delayed account results when switching computers with the same instance ID", async () => {
@@ -924,18 +984,21 @@ it("discards delayed account results when switching computers with the same inst
   );
   render(<App />);
   fireEvent.click(
-    (await screen.findAllByRole("button", { name: "Manage computer" }))[0],
+    (await screen.findAllByRole("button", { name: "Manage node" }))[0],
   );
   const alpha = screen.getByRole("region", {
-    name: "Manage computer · Alpha computer",
+    name: "Manage node · Alpha computer",
   });
   await within(alpha).findByText("alpha instance");
   fireEvent.click(within(alpha).getByRole("button", { name: /Manage/ }));
   fireEvent.click(
-    screen.getAllByRole("button", { name: "Manage computer" })[1],
+    within(screen.getByRole("navigation", { name: "Nodes" })).getByRole(
+      "button",
+      { name: "Beta computer · Online" },
+    ),
   );
   const beta = screen.getByRole("region", {
-    name: "Manage computer · Beta computer",
+    name: "Manage node · Beta computer",
   });
   await within(beta).findByText("beta instance");
   fireEvent.click(within(beta).getByRole("button", { name: /Manage/ }));
@@ -956,15 +1019,55 @@ it("discards delayed account results when switching computers with the same inst
   await within(beta).findByText("beta instance");
 });
 
+// Host facts are a new optional node endpoint: older Managers answer 404 and the
+// fleet page must degrade per computer. Recheck is a write through the central CSRF.
+it("shows each computer's IP and location and degrades for older Managers", async () => {
+  const fixture = centralFixture();
+  render(<App />);
+  const cards = await screen.findAllByRole("article");
+  await within(cards[0]).findByText("198.51.100.20");
+  expect(
+    within(cards[0]).getByText("Fixture City · Fixture Region · Fixture Country"),
+  ).toBeTruthy();
+  expect(within(cards[0]).getByText("192.0.2.10")).toBeTruthy();
+  await within(cards[1]).findByText(/Update this node's Manager/);
+  fireEvent.click(
+    within(cards[0]).getByRole("button", { name: "Manage node" }),
+  );
+  const alpha = screen.getByRole("region", {
+    name: "Manage node · Alpha computer",
+  });
+  expect(within(alpha).getByText(/alpha-host/)).toBeTruthy();
+  fireEvent.click(within(alpha).getByRole("button", { name: "Check again" }));
+  await waitFor(() =>
+    expect(
+      fixture.requests.find((request) => request.path.endsWith("/host/egress")),
+    ).toMatchObject({
+      path: "/api/federation/nodes/alpha/api/host/egress",
+      method: "POST",
+      csrf: "fake-central-csrf",
+    }),
+  );
+  await waitFor(() =>
+    expect(
+      (within(alpha).getByRole("button", { name: "Check again" }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true),
+  );
+});
+
 it("shows enrollment only in memory and revokes a computer without stopping instances", async () => {
   const fixture = centralFixture();
   vi.stubGlobal("confirm", () => true);
   render(<App />);
-  await screen.findByText("Alpha computer");
-  fireEvent.change(screen.getByLabelText("Computer name"), {
+  await screen.findAllByText("Alpha computer");
+  fireEvent.click(screen.getAllByRole("button", { name: "Add node" })[0]);
+  fireEvent.change(screen.getByLabelText("Node name"), {
     target: { value: "New computer" },
   });
-  fireEvent.click(screen.getByRole("button", { name: "Add computer" }));
+  fireEvent.click(
+    screen.getByRole("button", { name: "Generate connection code" }),
+  );
   const token = (await screen.findByLabelText(
     "One-time connection code",
   )) as HTMLInputElement;
@@ -978,7 +1081,8 @@ it("shows enrollment only in memory and revokes a computer without stopping inst
   });
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   expect(screen.queryByDisplayValue("fake-one-time-token")).toBeNull();
-  fireEvent.click(screen.getAllByRole("button", { name: "Revoke access" })[0]);
+  fireEvent.click(screen.getAllByRole("button", { name: "More actions" })[0]);
+  fireEvent.click(screen.getByRole("menuitem", { name: "Revoke access" }));
   await waitFor(() => expect(screen.queryByText("Alpha computer")).toBeNull());
   expect(
     fixture.requests.find((request) => request.method === "DELETE"),

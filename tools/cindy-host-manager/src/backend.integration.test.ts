@@ -28,7 +28,7 @@ class FakeLogin implements RuntimeLogin {
     exit() { this.exits.forEach(fn => fn(0)); }
 }
 class FakeRuntime implements DockerRuntime {
-    async testProxy(proxy: RuntimeProxy) { this.proxies.push(proxy); return { ip: '203.0.113.7', country: 'Fixture', region: 'Region', city: 'City' }; }
+    async testProxy(proxy: RuntimeProxy | null) { this.proxies.push(proxy); return { ip: '203.0.113.7', country: 'Fixture', region: 'Region', city: 'City' }; }
     states = new Map<string, RuntimeInspection['state']>();
     logins: FakeLogin[] = [];
     failCreate = false;
@@ -395,6 +395,26 @@ describe('host manager production HTTP and login security', () => {
         expect((await f.call('DELETE', `/api/networks/${network.id}`, undefined, h)).body).toEqual({ deleted: true });
         expect(f.runtime.networks.size).toBe(0);
         expect((await f.call('GET', '/api/networks', undefined, h)).body.networks).toEqual([]);
+    });
+    // Host facts (fleet page IP/location): new endpoint. Minimal input: two reads then a
+    // forced recheck. Observable: one direct (no proxy) egress probe until refreshed, and
+    // the refresh is a CSRF-guarded write.
+    it('reports host facts and probes direct egress once until a guarded recheck', async () => {
+        const f = await fixture();
+        const h = await f.signIn();
+        expect((await f.call('GET', '/api/host')).status).toBe(401);
+        const first = await f.call('GET', '/api/host', undefined, h);
+        expect(first.status).toBe(200);
+        expect(typeof first.body.hostname).toBe('string');
+        expect(Array.isArray(first.body.addresses)).toBe(true);
+        expect(first.body).toMatchObject({ egress: null, egressChecking: true });
+        await vi.waitFor(async () => expect((await f.call('GET', '/api/host', undefined, h)).body.egress)
+            .toMatchObject({ ip: '203.0.113.7', country: 'Fixture', region: 'Region', city: 'City' }));
+        expect(f.runtime.proxies).toEqual([null]);
+        expect((await f.call('POST', '/api/host/egress', undefined, { Cookie: h.Cookie!, Origin: h.Origin! })).status).toBe(403);
+        expect(f.runtime.proxies).toEqual([null]);
+        expect((await f.call('POST', '/api/host/egress', undefined, h)).body.egressChecking).toBe(true);
+        expect(f.runtime.proxies).toEqual([null, null]);
     });
     it('contains static paths and sets security headers', async () => {
         const f = await fixture(), html = await f.call('GET', '/');

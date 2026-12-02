@@ -26,6 +26,24 @@ export interface Instance {
     provider: "authenticated" | "missing" | "unknown";
   };
 }
+/** Read-only facts about a computer's Manager host (GET /api/host). */
+export interface HostInfo {
+  hostname: string;
+  os: string;
+  arch: string;
+  cpus: number;
+  memoryBytes: number;
+  addresses: string[];
+  egress: {
+    ip: string;
+    country: string;
+    region: string;
+    city: string;
+    checkedAt: string;
+  } | null;
+  egressChecking: boolean;
+  egressFailed: boolean;
+}
 /** Result of the in-container "hi" test. */
 export interface ProviderTest {
   ok: boolean;
