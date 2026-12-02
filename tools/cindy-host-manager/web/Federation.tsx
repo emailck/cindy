@@ -433,17 +433,25 @@ export function Federation({
   useEffect(() => {
     mounted.current = true;
     void refresh();
-    // Fleet connectivity changes without user interaction; retry only reads.
-    const timer = window.setInterval(() => void refresh(), 10_000);
+    // Fleet state changes slowly; poll reads once a minute and only while the
+    // page is visible. Returning to the page, focus and reconnect refresh at once.
+    const timer = window.setInterval(() => {
+      if (document.visibilityState !== "hidden") void refresh();
+    }, 60_000);
     const recover = () => void refresh();
+    const visible = () => {
+      if (document.visibilityState === "visible") void refresh();
+    };
     window.addEventListener("focus", recover);
     window.addEventListener("online", recover);
+    document.addEventListener("visibilitychange", visible);
     return () => {
       mounted.current = false;
       epoch.current++;
       window.clearInterval(timer);
       window.removeEventListener("focus", recover);
       window.removeEventListener("online", recover);
+      document.removeEventListener("visibilitychange", visible);
     };
   }, [api]);
   useEffect(() => {
