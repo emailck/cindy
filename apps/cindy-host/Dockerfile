@@ -2,7 +2,10 @@
 # system → launcher → Codex → Claude Code → runtime dependencies → host bundle (~7 MB).
 # The agent binaries (~840 MB) depend only on their pinned versions and installers, not on
 # host source, so source edits reuse the cached layers and identical layer digests.
-FROM node:22.22.0-bookworm-slim AS toolchain
+# The base is pinned by its multi-arch index digest: a re-pushed upstream tag would otherwise change
+# every layer above it and force servers to download the whole image again.
+ARG NODE_IMAGE=node:22.22.0-bookworm-slim@sha256:dd9d21971ec4395903fa6143c2b9267d048ae01ca6d3ea96f16cb30df6187d94
+FROM ${NODE_IMAGE} AS toolchain
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates python3 make g++ git \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /source
@@ -36,7 +39,10 @@ COPY tools ./tools
 COPY config/endpoint.global.json config/endpoint.json config/endpoint-manifest-mirrors.json ./config/
 COPY apps/cindy-host ./apps/cindy-host
 ENV XDT_SKIP_AGENT_BIN_INSTALL=1 ELECTRON_SKIP_BINARY_DOWNLOAD=1
-RUN pnpm install --filter @cindy/host... --frozen-lockfile --prod=false \
+RUN pnpm install --filter @cindy/host... --frozen-lockfile --prod=false
+# The build context has no .git, so the release script passes the commit; unset keeps the "unknown" fallback.
+ARG CINDY_HOST_BUILD_REVISION
+RUN if [ -z "$CINDY_HOST_BUILD_REVISION" ]; then unset CINDY_HOST_BUILD_REVISION; fi \
     && pnpm --filter @cindy/host build
 # Only the native runtime dependency versions and the bundle leave this stage.
 RUN cd apps/cindy-host && node -e 'const fs=require("node:fs"); fs.mkdirSync("/runtime/dist",{recursive:true}); const dependencies={}; for(const name of ["@napi-rs/keyring","better-sqlite3","sharp"]) dependencies[name]=name==="sharp"?require(name).versions.sharp:require(name+"/package.json").version; fs.writeFileSync("/runtime/package.json",JSON.stringify({private:true,dependencies}));' \
@@ -47,7 +53,7 @@ FROM toolchain AS runtime-deps
 COPY --from=build /runtime/package.json /runtime/package.json
 RUN npm install --prefix /runtime --omit=dev
 
-FROM node:22.22.0-bookworm-slim
+FROM ${NODE_IMAGE}
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git libsecret-1-0 locales tzdata \
     && printf 'en_US.UTF-8 UTF-8\n' > /etc/locale.gen && locale-gen \
     && ln -snf /usr/share/zoneinfo/America/Los_Angeles /etc/localtime \
@@ -72,3 +78,6 @@ ENV CINDY_HOST_DATA_DIR=/var/lib/cindy-host \
 USER node
 ENTRYPOINT ["cindy-host"]
 CMD ["serve"]
+# Metadata only (no layer), declared last so the revision never invalidates a cached layer.
+ARG CINDY_HOST_BUILD_REVISION
+LABEL org.opencontainers.image.revision="${CINDY_HOST_BUILD_REVISION}"

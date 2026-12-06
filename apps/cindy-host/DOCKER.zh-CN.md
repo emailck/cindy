@@ -143,3 +143,24 @@ Device Link 继续使用既有网络路径；这不是强制出口隔离。代�
 `GHSA-rgj7-g3m4-5g8c`（libheif，影响 `<0.35.4`）与 `GHSA-wq5f-xc86-pv6w`
 （librsvg，影响 `<0.35.5`）。这是既有直接依赖，管理工具未升级或放宽版本；需单独做
 依赖升级与媒体回归，不能把当前镜像记为依赖审计全通过。
+
+## 多台服务器的构建与发布
+
+多台服务器（含 x64 与 ARM64）时，不在每台服务器上各自构建，改为构建一次、经私有镜像
+仓库分发：`apps/cindy-host/scripts/release.sh`。
+
+- **构建**：`release.sh build --arm-host <ARM 构建机>`。用 `git archive` 打包已提交的
+  版本（未提交改动不会进镜像），amd64 在本机构建、arm64 在 ARM 构建机上原生构建，分别推送
+  `<commit>-amd64` / `<commit>-arm64`，再合并为同一个多架构标签 `<commit>`。
+- **分层更新**：层按变化频率排列，基础镜像固定 digest，层内时间戳统一归零
+  （`SOURCE_DATE_EPOCH=0` + `rewrite-timestamp`），即使构建缓存丢失，未变化的层摘要也不变。
+  普通代码改动只产生约 7 MB 的 dist 层，服务器拉取时只下载缺少的层。
+- **发布**：`release.sh deploy <commit> <ssh 主机>...`。在每台主机拉取镜像，把当前镜像另存为
+  `<别名>-prev`，再把管理工具 `CINDY_MANAGER_IMAGE` 使用的别名（如 `cindy-host:local`）
+  指向新镜像。管理工具会拒绝镜像名与配置不一致的容器，因此保持别名不变、不改配置。
+  运行中的实例不受影响；在管理工具中停止再启动实例才会用新镜像重建，数据卷保留。
+- **回退**：`release.sh rollback <ssh 主机>...` 把别名指回 `<别名>-prev`，再重启实例。
+- **仓库与凭证**：默认推送到 `ghcr.io/<origin 所属账号>/cindy-host`，可用
+  `CINDY_HOST_IMAGE_REPO` 覆盖。**仓库必须私有**：镜像内含 Claude Code 二进制。每台机器
+  事先自行 `docker login`：构建机用可写 token，服务器用只读 token；脚本不读取、不传递、
+  不保存任何 token。
