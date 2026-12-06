@@ -7,10 +7,23 @@ export interface Session {
     csrfToken: string;
     expiresAt: number;
 }
+export const DEFAULT_SESSION_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
+const MIN_SESSION_HOURS = 1;
+const MAX_SESSION_HOURS = 365 * 24;
+export function parseSessionLifetimeMs(raw: string | undefined): number {
+    if (raw === undefined || raw.trim() === '')
+        return DEFAULT_SESSION_LIFETIME_MS;
+    if (!/^\d+$/.test(raw.trim()))
+        throw new Error(`Invalid CINDY_MANAGER_SESSION_HOURS; use an integer between ${MIN_SESSION_HOURS} and ${MAX_SESSION_HOURS}.`);
+    const hours = Number(raw.trim());
+    if (!Number.isSafeInteger(hours) || hours < MIN_SESSION_HOURS || hours > MAX_SESSION_HOURS)
+        throw new Error(`Invalid CINDY_MANAGER_SESSION_HOURS; use an integer between ${MIN_SESSION_HOURS} and ${MAX_SESSION_HOURS}.`);
+    return hours * 60 * 60 * 1000;
+}
 export class Auth {
     private sessions = new Map<string, Session>();
     private attempts: number[] = [];
-    constructor(private store: Store, readonly lifetimeMs = 8 * 60 * 60 * 1000, private now = Date.now) { }
+    constructor(private store: Store, readonly lifetimeMs = DEFAULT_SESSION_LIFETIME_MS, private now = Date.now) { }
     initialized() { return !!this.store.get('password'); }
     initialize(password: string) {
         if (this.initialized())

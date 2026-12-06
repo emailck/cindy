@@ -220,7 +220,8 @@ browser or to managed containers.
 Configuration: `CINDY_MANAGER_HOST` (default `127.0.0.1`),
 `CINDY_MANAGER_PORT` (default `8787`), `CINDY_MANAGER_IMAGE`,
 `CINDY_MANAGER_DOCKER_SOCKET` (optional local socket),
-`CINDY_MANAGER_DATA_DIR`, and `CINDY_MANAGER_ORIGIN`.
+`CINDY_MANAGER_DATA_DIR`, `CINDY_MANAGER_ORIGIN`, and
+`CINDY_MANAGER_SESSION_HOURS` (optional integer 1–8760, default `720` / 30 days).
 Non-loopback binding requires an explicit HTTPS origin behind a TLS proxy.
 Use a service supervisor with the same private data path and image configuration
 for unattended operation. Each standalone manager stays on its Docker host. A central manager does not

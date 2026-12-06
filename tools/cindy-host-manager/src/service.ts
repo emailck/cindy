@@ -113,7 +113,8 @@ export class ManagerService {
     private busy = new Set<string>();
     private errors = new Map<string, string>();
     readonly logins = new Map<string, LoginOperation>();
-    constructor(readonly store: Store, readonly runtime: DockerRuntime, readonly image: string, readonly loginTimeoutMs = 10 * 60 * 1000, readonly gatewayImage?: string) { }
+    /** Instance login window; matches the 5-minute browser login deadline inside cindy-host. */
+    constructor(readonly store: Store, readonly runtime: DockerRuntime, readonly image: string, readonly loginTimeoutMs = 5 * 60 * 1000, readonly gatewayImage?: string) { }
     private networkRecord(id: string): NetworkRecord {
         const record = UUID.test(id) ? this.store.secret<NetworkRecord>(`network:${id}`) : undefined;
         if (!record) throw new ApiError(404, 'NOT_FOUND', 'Network not found.');

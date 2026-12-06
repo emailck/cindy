@@ -13,7 +13,11 @@ export interface ServerOptions {
     auth: Auth;
     origin: string;
     webDirectory: string;
+    /** Browser terminal ping interval; idle login terminals must outlive reverse-proxy idle timeouts. */
+    heartbeatMs?: number;
 }
+/** Below common proxy idle limits (nginx 60s default, Cloudflare 100s). */
+export const TERMINAL_HEARTBEAT_MS = 20_000;
 const runtimeErrors: Record<string, [
     number,
     string
@@ -60,7 +64,7 @@ async function body(req: IncomingMessage): Promise<unknown> {
         throw new ApiError(400, 'INVALID_JSON', 'Invalid JSON.');
     }
 }
-export function createManagerServer({ service, auth, origin, webDirectory, mode = 'standalone', hub, connector }: ServerOptions) {
+export function createManagerServer({ service, auth, origin, webDirectory, mode = 'standalone', hub, connector, heartbeatMs = TERMINAL_HEARTBEAT_MS }: ServerOptions) {
     if (mode === 'central' ? (!hub || !!service || !!connector) : (!service || !!hub))
         throw new Error('Manager mode requires only its matching service.');
     async function revoke(owner: string) { hub?.revokeOwner(owner); await service?.revoke(owner); }
@@ -390,10 +394,24 @@ export function createManagerServer({ service, auth, origin, webDirectory, mode 
         void service?.sweep(id => auth.active(id) || !!connector?.isOwnerActive(id));
     }, 1000);
     sweep.unref();
+    // Login terminals sit silent while the user signs in elsewhere; ping keeps proxies from
+    // closing them (which cancels the login). A peer missing a whole interval is dead.
+    // handleUpgrade (noServer) never emits 'connection', so sockets are enrolled here.
+    const watched = new WeakSet<WebSocket>(), awaiting = new WeakSet<WebSocket>();
+    const heartbeat = setInterval(() => {
+        for (const ws of wss.clients) {
+            if (awaiting.has(ws)) { ws.terminate(); continue; }
+            if (!watched.has(ws)) { watched.add(ws); ws.on('pong', () => awaiting.delete(ws)); }
+            awaiting.add(ws);
+            try { ws.ping(); } catch { ws.terminate(); }
+        }
+    }, heartbeatMs);
+    heartbeat.unref();
     return {
         server,
         async close() {
             clearInterval(sweep);
+            clearInterval(heartbeat);
             let cleanupError:unknown;
             try {hub?.close(); await connector?.close(); await service?.close();} catch(error) {cleanupError=error;}
             for(const client of wss.clients) client.terminate();

@@ -10,7 +10,7 @@ import { request } from 'node:http';
 import { once } from 'node:events';
 import { WebSocket } from 'ws';
 import { Store } from './store.js';
-import { Auth } from './auth.js';
+import { Auth, DEFAULT_SESSION_LIFETIME_MS, parseSessionLifetimeMs } from './auth.js';
 import { ManagerService } from './service.js';
 import { createManagerServer } from './server.js';
 import type { DockerRuntime, ProbeKind, RuntimeInstance, RuntimeInspection, RuntimeLogin, RuntimeNetwork, RuntimeProxy } from './runtime-types.js';
@@ -65,13 +65,13 @@ class FakeRuntime implements DockerRuntime {
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse())
     await cleanup(); });
-async function fixture() {
+async function fixture(options: { heartbeatMs?: number } = {}) {
     const directory = mkdtempSync(join(tmpdir(), 'cindy-manager-test-'));
     let now = Date.now();
     const store = new Store(directory), auth = new Auth(store, 60000, () => now), runtime = new FakeRuntime(), service = new ManagerService(store, runtime, 'test:local');
     auth.initialize('invalid-test-password');
     writeFileSync(join(directory, 'index.html'), '<html>fixture</html>');
-    const app = createManagerServer({ service, auth, origin: 'http://manager.test', webDirectory: directory });
+    const app = createManagerServer({ service, auth, origin: 'http://manager.test', webDirectory: directory, heartbeatMs: options.heartbeatMs });
     await new Promise<void>(done => app.server.listen(0, '127.0.0.1', done));
     const address = app.server.address();
     if (!address || typeof address === 'string')
@@ -100,7 +100,7 @@ async function fixture() {
     }
     async function signIn() { const result = await call('POST', '/api/session', { password: 'invalid-test-password' }, { Origin: 'http://manager.test' }); expect(result.status).toBe(200); return { Cookie: result.headers['set-cookie'][0].split(';')[0], Origin: 'http://manager.test', 'X-CSRF-Token': result.body.csrfToken } as Record<string, string>; }
     async function create(headers: Record<string, string>) { const result = await call('POST', '/api/instances', { name: 'Test host', engine: 'codex', proxyMode: 'none' }, headers); expect(result.status).toBe(201); return result.body.instance.id as string; }
-    function socket(loginId: string, headers: Record<string, string>) { return new WebSocket(`ws://127.0.0.1:${port}/api/logins/${loginId}`, { headers: { Host: 'manager.test', ...headers } }); }
+    function socket(loginId: string, headers: Record<string, string>, autoPong = true) { return new WebSocket(`ws://127.0.0.1:${port}/api/logins/${loginId}`, { headers: { Host: 'manager.test', ...headers }, autoPong }); }
     return { directory, store, auth, runtime, service, call, signIn, create, socket, expire: () => { now += 60001; } };
 }
 describe('host manager production HTTP and login security', () => {
@@ -208,6 +208,27 @@ describe('host manager production HTTP and login security', () => {
         await once(ws, 'close');
         expect(f.runtime.logins[0]!.cancelled).toBe(true);
         expect(f.runtime.logins[0]!.inputData).toBe('invalid-test-answer\r');
+    });
+    // 测试价值：登录链接生成后终端长时间无输出，反向代理按空闲超时切断 WebSocket，
+    // 连接关闭即取消登录，前端显示「已断开」。服务端心跳保活；不回 pong 的死连接才终止。
+    // 缺口：相邻用例只有客户端主动 ping，服务端从不发心跳。最小失败输入：打开终端后无任何输出。
+    // tier：integration（真实 socket，心跳间隔注入 20ms，无固定等待）。
+    it('keeps an idle login terminal alive with server pings and cancels only an unresponsive one', async () => {
+        const f = await fixture({ heartbeatMs: 20 }), h = await f.signIn();
+        const live = await f.call('POST', `/api/instances/${await f.create(h)}/login`, { target: 'provider' }, h);
+        const ws = f.socket(live.body.loginId, h);
+        await once(ws, 'open');
+        for (let i = 0; i < 3; i++) await once(ws, 'ping');
+        expect(ws.readyState).toBe(WebSocket.OPEN);
+        expect(f.runtime.logins[0]!.cancelled).toBe(false);
+        const dead = await f.call('POST', `/api/instances/${await f.create(h)}/login`, { target: 'provider' }, h);
+        const silent = f.socket(dead.body.loginId, h, false);
+        await once(silent, 'open');
+        await once(silent, 'close');
+        await vi.waitFor(() => expect(f.runtime.logins[1]!.cancelled).toBe(true));
+        expect(f.runtime.logins[0]!.cancelled).toBe(false);
+        ws.close();
+        await once(ws, 'close');
     });
     // MGR-010: the terminal is output-only. Only an explicit single-line answer
     // may reach native stdin; rejected values must never be reflected to the browser.
@@ -469,5 +490,44 @@ describe('host manager production HTTP and login security', () => {
         symlinkSync('/etc/hostname', join(f.directory, 'escape'));
         expect((await f.call('GET', '/escape')).status).toBe(404);
         expect((await f.call('GET', '/..%2f..%2fetc%2fhostname')).status).toBe(404);
+    });
+    // 测试价值：覆盖 CINDY_MANAGER_SESSION_HOURS 解析与默认 30 天管理员会话 Cookie Max-Age。
+    // 最小失败输入：空值/自定义小时/越界与非法字符串，以及默认构造的 Auth 登录响应头。
+    it('defaults admin sessions to 30 days and validates CINDY_MANAGER_SESSION_HOURS', async () => {
+        expect(parseSessionLifetimeMs(undefined)).toBe(DEFAULT_SESSION_LIFETIME_MS);
+        expect(parseSessionLifetimeMs('  ')).toBe(DEFAULT_SESSION_LIFETIME_MS);
+        expect(parseSessionLifetimeMs('1')).toBe(3_600_000);
+        expect(parseSessionLifetimeMs('24')).toBe(86_400_000);
+        expect(parseSessionLifetimeMs('8760')).toBe(365 * 24 * 3_600_000);
+        for (const bad of ['0', '-1', '1.5', '8761', '24h', 'abc'])
+            expect(() => parseSessionLifetimeMs(bad)).toThrow(/CINDY_MANAGER_SESSION_HOURS/);
+
+        const directory = mkdtempSync(join(tmpdir(), 'cindy-manager-session-'));
+        const store = new Store(directory), auth = new Auth(store), runtime = new FakeRuntime(), service = new ManagerService(store, runtime, 'test:local');
+        auth.initialize('invalid-test-password');
+        writeFileSync(join(directory, 'index.html'), '<html>fixture</html>');
+        const app = createManagerServer({ service, auth, origin: 'http://manager.test', webDirectory: directory });
+        await new Promise<void>(done => app.server.listen(0, '127.0.0.1', done));
+        const address = app.server.address();
+        if (!address || typeof address === 'string')
+            throw new Error('Address missing');
+        cleanups.push(async () => { await app.close(); store.close(); rmSync(directory, { recursive: true, force: true }); });
+        const login = await new Promise<{ status: number; headers: Record<string, any> }>((resolve, reject) => {
+            const payload = JSON.stringify({ password: 'invalid-test-password' });
+            const req = request({
+                hostname: '127.0.0.1',
+                port: address.port,
+                path: '/api/session',
+                method: 'POST',
+                headers: { Host: 'manager.test', Origin: 'http://manager.test', 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(payload) },
+            }, res => {
+                res.resume();
+                res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers }));
+            });
+            req.on('error', reject);
+            req.end(payload);
+        });
+        expect(login.status).toBe(200);
+        expect(String(login.headers['set-cookie'])).toContain(`Max-Age=${30 * 24 * 60 * 60}`);
     });
 });

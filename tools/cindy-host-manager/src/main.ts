@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { randomBytes } from 'node:crypto';
 import { openSync, closeSync, writeFileSync, fstatSync, lstatSync, unlinkSync } from 'node:fs';
 import { Store } from './store.js';
-import { Auth } from './auth.js';
+import { Auth, parseSessionLifetimeMs } from './auth.js';
 import { ApiError, ManagerService } from './service.js';
 import { createManagerServer } from './server.js';
 import { DockerRuntimeAdapter } from './docker-runtime.js';
@@ -88,7 +88,15 @@ async function main() {
     }
     if (command !== 'serve')
         throw new StartupError('Use init, serve, connect or disconnect.');
-    if (!auth.initialized())
+    let sessionLifetimeMs: number;
+    try {
+        sessionLifetimeMs = parseSessionLifetimeMs(process.env.CINDY_MANAGER_SESSION_HOURS);
+    }
+    catch (error) {
+        throw new StartupError(error instanceof Error ? error.message : 'Invalid CINDY_MANAGER_SESSION_HOURS.');
+    }
+    const serveAuth = new Auth(store, sessionLifetimeMs);
+    if (!serveAuth.initialized())
         throw new StartupError('Initialize the administrator locally with init before starting.');
     const host = process.env.CINDY_MANAGER_HOST ?? '127.0.0.1';
     const port = Number(process.env.CINDY_MANAGER_PORT ?? 8787);
@@ -116,7 +124,7 @@ async function main() {
         : undefined;
     const hub = mode === 'central' ? new FederationHub(store) : undefined;
     const connector = service ? new FederationConnector({ service, store }) : undefined;
-    const app = createManagerServer({ auth, service, mode, hub, connector, origin, webDirectory: join(dirname(fileURLToPath(import.meta.url)), 'web') });
+    const app = createManagerServer({ auth: serveAuth, service, mode, hub, connector, origin, webDirectory: join(dirname(fileURLToPath(import.meta.url)), 'web') });
     await new Promise<void>((done, reject) => { app.server.once('error', reject); app.server.listen(port, host, done); });
     connector?.start();
     service?.startAccountRefresh();
