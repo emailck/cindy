@@ -90,7 +90,8 @@ cmd_build() {
 REMOTE=$(cat <<'EOS'
 set -euo pipefail
 mode="$1"; ref="${2:-}"
-alias="$(systemctl show -p Environment "$SERVICE" 2>/dev/null | tr ' ' '\n' | sed -n 's/^CINDY_MANAGER_IMAGE=//p')"
+# The first assignment carries the "Environment=" prefix.
+alias="$(systemctl show -p Environment "$SERVICE" 2>/dev/null | sed 's/^Environment=//' | tr ' ' '\n' | sed -n 's/^CINDY_MANAGER_IMAGE=//p')"
 [ -n "$alias" ] || { echo "error: CINDY_MANAGER_IMAGE not found in $SERVICE" >&2; exit 1; }
 prev="$alias-prev"
 id() { docker image inspect --format '{{.Id}}' "$1" 2>/dev/null || true; }

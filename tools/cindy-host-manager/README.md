@@ -303,6 +303,30 @@ replacement for any standalone machine's data directory or its backups.
 Implementation and acceptance scope: [plan](../../docs/cindy-manager-federation-plan.md)
 and [progress](../../docs/cindy-manager-federation-progress.md).
 
+## Versioned releases on several servers
+
+`scripts/release.sh` builds once and installs the same artifact everywhere. The
+manager is pure JavaScript, so one file-only image serves amd64 and arm64; servers
+never run it, they extract it to `/opt/cindy-host-manager/releases/<commit>` and
+systemd starts from the `current` symlink. Run users and data directories stay as
+they are.
+
+- `release.sh build` packs the committed tree with `git archive` and pushes
+  `ghcr.io/<origin owner>/cindy-host-manager:<commit>` (override with
+  `CINDY_MANAGER_IMAGE_REPO`; keep the repository private). Dependencies and
+  `dist` are separate layers, so a code change downloads only `dist`.
+- `release.sh migrate <commit> <ssh host>...` is a one-time step per server: it
+  installs the release and adds a systemd drop-in to every
+  `cindy-host-manager*.service` that starts it from `current` with the unit's
+  existing Node binary. If a unit is not healthy afterwards the drop-in is removed
+  and the old start command restored.
+- `release.sh deploy <commit> <ssh host>...` switches `current`, restarts the
+  manager units and checks that each is active and answers HTTP on its port; on
+  failure it switches back. `release.sh rollback <ssh host>...` returns to
+  `previous`. Restarting the manager does not stop running CLI instances.
+- Log in to ghcr.io with `docker login` on each machine yourself (write access
+  on the build machine, read-only on servers). The script never handles tokens.
+
 ## Development and validation
 
 `npm run build` emits `dist/main.js` and `dist/web`. Production startup needs
