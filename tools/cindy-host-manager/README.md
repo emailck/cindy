@@ -326,6 +326,17 @@ they are.
   `previous`. Restarting the manager does not stop running CLI instances.
 - Log in to ghcr.io with `docker login` on each machine yourself (write access
   on the build machine, read-only on servers). The script never handles tokens.
+- The health check requests `/` on each unit's port with the Host header of its
+  `CINDY_MANAGER_ORIGIN` (default `http://<host>:<port>`), because the manager
+  rejects any other Host. Releases older than `current`, `previous` and the
+  three newest are pruned after a successful deploy.
+- Administrator web sessions live in memory: after a restart, sign in again.
+  Restarting a central manager briefly disconnects every enrolled machine, which
+  reconnects on its own, so deploy the central host last.
+- `migrate` leaves the old install directory untouched. Deleting the drop-in
+  (`/etc/systemd/system/<unit>.d/10-release-layout.conf`) and running
+  `systemctl daemon-reload` plus a restart returns to the old start command;
+  remove the old directory only once the release layout has proven stable.
 
 ## Development and validation
 

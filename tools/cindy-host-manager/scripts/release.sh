@@ -98,11 +98,15 @@ switch_to() { # $1 = release dir relative to ROOT
 }
 restart_all() { local u; for u in $units; do $S systemctl restart "$u"; done; }
 healthy() {
-  local u port code i
+  local u port listen origin host code i
   for u in $units; do
     port="$(env_of "$u" CINDY_MANAGER_PORT)"; port="${port:-8787}"
+    listen="$(env_of "$u" CINDY_MANAGER_HOST)"; listen="${listen:-127.0.0.1}"
+    # The manager rejects any Host header other than its configured origin's host.
+    origin="$(env_of "$u" CINDY_MANAGER_ORIGIN)"; origin="${origin:-http://$listen:$port}"
+    host="${origin#*://}"; host="${host%%/*}"
     for i in 1 2 3 4 5 6 7 8 9 10; do
-      code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:$port/" || true)"
+      code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' -H "Host: $host" "http://127.0.0.1:$port/" || true)"
       systemctl is-active -q "$u" && case "$code" in 2??|3??|401) break ;; esac
       [ "$i" = 10 ] && { echo "$u: not healthy (state $(systemctl is-active "$u"), http $code)" >&2; return 1; }
       sleep 2
