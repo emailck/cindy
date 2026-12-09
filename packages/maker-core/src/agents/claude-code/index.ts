@@ -4791,13 +4791,18 @@ export class ClaudeCodeAgent extends BaseAgent {
     }
 
     const canceledBridgeQueries = new WeakSet<Query>();
-    // The SDK can drain our input queue before Claude consumes the buffered steer.
-    let lastSteerTurnGeneration: number | null = null;
+    // Keep the retirement marker even after receipts arrive: UUID-less input
+    // can still be buffered in the CLI and run if we only interrupt the Query.
+    let queryHasSteeredInput = false;
     let unconsumedSteeredMessageUuids: string[] = [];
+    let lastTopLevelApiMessageId: string | null = null;
+    let requestingSteers: { uuids: string[]; afterApiMessageId: string | null } | null = null;
     const clearSteeredInput = (): string[] => {
-      lastSteerTurnGeneration = null;
+      queryHasSteeredInput = false;
       const discarded = unconsumedSteeredMessageUuids;
       unconsumedSteeredMessageUuids = [];
+      lastTopLevelApiMessageId = null;
+      requestingSteers = null;
       return discarded;
     };
     // RemoteQuery.close() is asynchronous. User Stop records the in-flight
@@ -5620,7 +5625,6 @@ export class ClaudeCodeAgent extends BaseAgent {
         }
       }
       turnInFlight = false;
-      if (lastSteerTurnGeneration !== null && turnState.generation > lastSteerTurnGeneration) clearSteeredInput();
       clearUpstreamResponseIdle();
       // 本轮已经是静默 /compact。瞬时失败由 onCompactCanceled 打开重试，等下一轮用户
       // turn 结束再压；这里立刻再注入会把 401/过载打成紧循环。
@@ -5821,10 +5825,47 @@ export class ClaudeCodeAgent extends BaseAgent {
             )?.parent_tool_use_id;
             const isTopLevelProviderActivity =
               typeof rawParentToolUseId !== 'string' || rawParentToolUseId.length === 0;
+            if (isTopLevelProviderActivity && rawType === 'system' && rawSubtype === 'status' && rawStatus === 'requesting') {
+              // The native CLI lists the inputs in this request. Capture those
+              // steers now, but wait for a response before acknowledging them.
+              const inputUuids = (rawMsg as { user_message_uuids?: unknown }).user_message_uuids;
+              requestingSteers = {
+                uuids: Array.isArray(inputUuids)
+                  ? unconsumedSteeredMessageUuids.filter(id => inputUuids.includes(id)) : [],
+                afterApiMessageId: lastTopLevelApiMessageId,
+              };
+            }
             if (isTopLevelProviderActivity && (rawType === 'assistant' || rawType === 'stream_event')) {
+              const frame = rawMsg as {
+                user_message_uuid?: unknown;
+                user_message_uuids?: unknown;
+                message?: { id?: unknown };
+                event?: { type?: unknown; message?: { id?: unknown } };
+              };
+              const startsResponse = rawType === 'stream_event' && frame.event?.type === 'message_start';
+              const rawApiId = rawType === 'assistant' ? frame.message?.id
+                : startsResponse ? frame.event?.message?.id : undefined;
+              const apiId = typeof rawApiId === 'string' && rawApiId.length > 0 ? rawApiId : null;
+              // Gateways may reuse response IDs. A streamed start can confirm
+              // the request even then; a late full response with the old ID cannot.
+              const requestReceipt = requestingSteers && apiId &&
+                (apiId !== requestingSteers.afterApiMessageId || startsResponse)
+                ? requestingSteers : null;
+              if (unconsumedSteeredMessageUuids.length > 0 &&
+                  (requestReceipt || typeof frame.user_message_uuid === 'string' || Array.isArray(frame.user_message_uuids))) {
+                const consumed = new Set(requestReceipt?.uuids);
+                if (typeof frame.user_message_uuid === 'string') consumed.add(frame.user_message_uuid);
+                if (Array.isArray(frame.user_message_uuids)) {
+                  for (const id of frame.user_message_uuids) if (typeof id === 'string') consumed.add(id);
+                }
+                unconsumedSteeredMessageUuids = unconsumedSteeredMessageUuids.filter(id => !consumed.has(id));
+              }
+              if (requestReceipt) requestingSteers = null;
+              if (apiId) lastTopLevelApiMessageId = apiId;
               resumedStartupQueries.delete(currentQ);
             }
             if (isTopLevelProviderActivity && rawType === 'result') {
+              requestingSteers = null;
               const startupFlush = resumedStartupQueries.delete(currentQ)
                 && (sendInAcceptPhase || !isSlashCommandUserContent(replayableUserInput?.message.content));
               const noProgress = !turnState.apiCalls && !turnState.toolUses && !turnState.sawCompactBoundary
@@ -5858,8 +5899,6 @@ export class ClaudeCodeAgent extends BaseAgent {
                 sdkSessionId,
               });
               beginNewTurn(mutableFastMode ? 'priority' : 'standard');
-              // Only a new top-level provider turn confirms consumption of buffered steers.
-              if (lastSteerTurnGeneration !== null && turnState.generation > lastSteerTurnGeneration) clearSteeredInput();
               resetToolLoopGuards();
               turnInFlight = true;
             }
@@ -6881,7 +6920,6 @@ export class ClaudeCodeAgent extends BaseAgent {
         // 兜底重置 currentTurn —— 上一 turn 异常 / abort 时 endTurn 可能没跑,
         // 防止 currentTurn 残留累加到下一 turn (lastApi / contextWindow / cost 跨 turn 保留)
         beginNewTurn(mutableFastMode ? 'priority' : 'standard');
-        if (lastSteerTurnGeneration !== null && turnState.generation > lastSteerTurnGeneration) clearSteeredInput();
         resetToolLoopGuards();
         // 标记 turn 进入 in-flight 态 (translator.onTurnEnd 在 result 事件回调时清);
         // rewind preview/commit 守卫读 isTurnRunning() 决定能否操作。
@@ -7066,7 +7104,7 @@ export class ClaudeCodeAgent extends BaseAgent {
           // received it.
           throw new Error('No active Claude turn to steer: input queue is closed');
         }
-        lastSteerTurnGeneration = turnState.generation;
+        queryHasSteeredInput = true;
         if (sendOpts?.messageUuid) unconsumedSteeredMessageUuids.push(sendOpts.messageUuid);
         const awaitingClaim = activeContinuationClaim();
         if (awaitingClaim?.state === 'awaiting') {
@@ -7227,7 +7265,7 @@ export class ClaudeCodeAgent extends BaseAgent {
         // (同一控制通道按序处理)。interrupt 用 5s 超时防止 SDK retry backoff 死等；
         // 超时或失败时关 query 让下次 send 走 lazy rebuild。
         const stopRequests = stopRunningWakeBackgroundTasks('user_stop');
-        if (lastSteerTurnGeneration !== null) {
+        if (queryHasSteeredInput) {
           // Interrupting first lets the old process advance into its buffered input.
           void settleWakeStopRequests(stopRequests);
           const cancelledQuery = q;

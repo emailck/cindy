@@ -502,6 +502,101 @@ describe('ClaudeCodeAgent abort stops background wake tasks', () => {
     await handle.close();
   });
 
+  // Unit, upstream eaae2d9e8a (#15185): the existing close tests cover buffered
+  // input but no native receipts. Through send/steer/abort, distinguish an
+  // acknowledged A from a buffered B in the actual Stop terminal.
+  it.each([
+    ['assistant receipt', ['steer-b']],
+    ['stream receipt', ['steer-b']],
+    ['batch receipt', []],
+    ['sidechain receipt', ['steer-a', 'steer-b']],
+    ['untagged next turn', ['steer-a', 'steer-b']],
+    ['request and new response', ['steer-b']],
+    ['request and reused response ID', ['steer-b']],
+    ['request and late old response', ['steer-a', 'steer-b']],
+    ['request without response', ['steer-a', 'steer-b']],
+    ['sidechain request', ['steer-a', 'steer-b']],
+    ['request cleared by result', ['steer-a', 'steer-b']],
+  ] as const)('reports the remaining buffered steers on Stop (%s)', async (scenario, expected) => {
+    const { handle, stream, events, collected, fakeQuery } = await startSessionWithStream();
+    const responseStart = (id: string) => ({
+      type: 'stream_event',
+      event: { type: 'message_start', message: { id } },
+    });
+    const response = (id: string) => ({
+      ...assistantText('full response'),
+      message: { role: 'assistant', content: [{ type: 'text', text: 'full response' }], id },
+    });
+    const requesting = (parentToolUseId?: string) => ({
+      type: 'system', subtype: 'status', status: 'requesting',
+      user_message_uuids: ['steer-a'], parent_tool_use_id: parentToolUseId,
+    });
+    try {
+      await handle.send({ type: 'user', content: 'start' });
+      stream.emit(responseStart('response-1'));
+      stream.emit(assistantText('initial response'));
+      await waitFor(() => events.some(e => e.type === 'text' && JSON.stringify(e.data).includes('initial response')), 'initial response');
+      await handle.steer!({ type: 'user', content: 'first steer' }, { messageUuid: 'steer-a' });
+      if (scenario === 'request and reused response ID') stream.emit(requesting());
+      await handle.steer!({ type: 'user', content: 'second steer' }, { messageUuid: 'steer-b' });
+
+      switch (scenario) {
+        case 'assistant receipt':
+          stream.emit({ ...response('response-1'), user_message_uuid: 'unrelated', user_message_uuids: ['steer-a'] });
+          break;
+        case 'stream receipt':
+          stream.emit({ ...responseStart('response-2'), user_message_uuid: 'steer-a' });
+          break;
+        case 'batch receipt':
+          stream.emit({ ...response('response-1'), user_message_uuids: ['steer-a', 'steer-b'] });
+          break;
+        case 'sidechain receipt':
+          stream.emit({ ...response('response-2'), parent_tool_use_id: 'child-tool', user_message_uuid: 'steer-a' });
+          break;
+        case 'untagged next turn':
+          stream.emit(turnResult());
+          stream.emit(response('response-2'));
+          break;
+        case 'request and new response':
+          stream.emit(requesting());
+          stream.emit(response('response-2'));
+          break;
+        case 'request and reused response ID':
+          stream.emit(responseStart('response-1'));
+          break;
+        case 'request and late old response':
+          stream.emit(requesting());
+          stream.emit(response('response-1'));
+          break;
+        case 'request without response':
+          stream.emit(requesting());
+          break;
+        case 'sidechain request':
+          stream.emit(requesting('child-tool'));
+          stream.emit(response('response-2'));
+          break;
+        case 'request cleared by result':
+          stream.emit(requesting());
+          stream.emit(turnResult());
+          stream.emit(response('response-2'));
+          break;
+      }
+      stream.emit(assistantText('frames drained'));
+      await waitFor(() => events.some(e => e.type === 'text' && JSON.stringify(e.data).includes('frames drained')), 'frames forwarded');
+      const from = events.length;
+      await handle.abort();
+      expect(fakeQuery.interrupt).not.toHaveBeenCalled();
+      expect(fakeQuery.close).toHaveBeenCalledOnce();
+      await waitFor(() => events.slice(from).some(e => e.type === 'done'), 'stop terminal');
+      const discarded = events.slice(from).flatMap(e => (e.data as { discardedSteerMessageUuids?: string[] })?.discardedSteerMessageUuids ?? []);
+      expect(discarded).toEqual(expected);
+    } finally {
+      stream.end();
+      await handle.close();
+      await collected;
+    }
+  });
+
   it('graceful stop cancels a Session send while Claude is still converting attachments', async () => {
     const { handle, stream, fakeQuery } = await startSessionWithStream();
     const session = wrapInSession(handle);
