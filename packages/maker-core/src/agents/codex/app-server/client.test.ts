@@ -491,6 +491,33 @@ describe('AppServerClient request timeout', () => {
 });
 
 describe('AppServerClient server requests', () => {
+  // 52c7ef43e5: object-only fixtures missed scalars throwing and arrays logging raw input.
+  it('skips non-object JSON and keeps pending requests and notifications working', async () => {
+    const transport = new FakeTransport();
+    const warn = vi.fn();
+    const log: Logger = { ...logger, warn, child: () => log };
+    const client = new AppServerClient({ createTransport: () => transport, logger: log });
+    const onNotification = vi.fn();
+    client.onNotification('thread/started', onNotification);
+    client.start();
+    try {
+      const response = client.request('model/list');
+      void response.catch(() => {});
+      const { id } = JSON.parse(transport.lines[0]!);
+      for (const line of ['123', 'null', 'true', '"private banner"', '[]', '[{"id":1,"result":{}}]']) {
+        expect(() => transport.emitLine(line)).not.toThrow();
+      }
+      expect(warn.mock.calls).toEqual(Array.from({ length: 6 }, () => ['invalid incoming message envelope']));
+      expect(onNotification).not.toHaveBeenCalled();
+      transport.emitLine({ id, result: { data: [] } });
+      transport.emitLine({ method: 'thread/started', params: { threadId: 'thread-1' } });
+      await expect(response).resolves.toEqual({ data: [] });
+      expect(onNotification).toHaveBeenCalledWith({ threadId: 'thread-1' });
+    } finally {
+      await client.close();
+    }
+  });
+
   it('passes request id/method metadata to handlers and answers the original JSON-RPC request', async () => {
     const transport = new FakeTransport();
     const client = new AppServerClient({
@@ -519,5 +546,70 @@ describe('AppServerClient server requests', () => {
       id: 'server-req-1',
       result: { answers: { q1: { answers: ['A'] } } },
     });
+  });
+});
+
+describe('AppServerClient structured stderr', () => {
+  // b133dde435: auth-only stderr coverage missed timing delivery and identifier leakage.
+  it('delivers structured timing without logging valid or unreadable timing traces', async () => {
+    const transport = new FakeTransport();
+    const stderr = vi.fn();
+    const onResponseTiming = vi.fn();
+    const log: Logger = { ...logger, debug: stderr, warn: stderr, error: stderr, child: () => log };
+    const options = { createTransport: () => transport, logger: log, onResponseTiming };
+    const client = new AppServerClient(options);
+    client.start();
+    try {
+      const target = 'codex_api::responses_websocket_timing';
+      const payload = JSON.stringify({ timing_metrics: {
+        response_id: 'resp-1', num_sampled_tokens_total: 51,
+        critical_path: { sampling_and_stream_total_ms: 894 },
+      } });
+      const fields = { message: 'responses websocket timing', thread_id: 't', turn_id: 'u', warmup: false, payload };
+      transport.emitStderr(JSON.stringify({ level: 'TRACE', target, fields, span: { thread_id: 'outer' } }));
+      const text = `TRACE ${target}: responses websocket timing thread_id="t" turn_id="u" warmup=false payload=${JSON.stringify(payload)}`;
+      transport.emitStderr(text);
+      transport.emitStderr(text.replace(target, `request{thread_id="outer"}: ${target}`));
+      transport.emitStderr(text.replace('thread_id=', 'session_id="outer" thread_id='));
+      transport.emitStderr(JSON.stringify({ level: 'TRACE', target, fields: { ...fields, warmup: true } }));
+      transport.emitStderr(`{"target":"${target}","fields":{"thread_id":"private","payload":`);
+      transport.emitStderr(JSON.stringify({ level: 'TRACE', target, fields: { ...fields, payload: ' '.repeat(128 * 1024) + payload } }));
+      const sample = { threadId: 't', turnId: 'u', responseId: 'resp-1', sampledTokensTotal: 51, samplingMs: 894 };
+      expect.soft(onResponseTiming.mock.calls).toEqual([[sample], [sample]]);
+      expect(stderr).not.toHaveBeenCalled();
+    } finally {
+      await client.close();
+    }
+  });
+
+  // b133dde435: JSON level and error details disambiguate harmless DELETE 404 from failures.
+  it('filters confirmed cleanup noise and preserves structured error severity', async () => {
+    const transport = new FakeTransport();
+    const debug = vi.fn();
+    const warn = vi.fn();
+    const error = vi.fn();
+    const log: Logger = { ...logger, debug, warn, error, child: () => log };
+    const client = new AppServerClient({ createTransport: () => transport, logger: log });
+    client.start();
+    const line = (target: string, message: string, details = {}, level = 'ERROR') =>
+      JSON.stringify({ level, target, fields: { message, ...details } });
+    const stream = 'rmcp::transport::streamable_http_client';
+    const service = 'rmcp::service';
+    const deleted = line(stream, 'fail to delete session: DELETE returned HTTP 404');
+    const failedTool = line(stream, 'tools/call failed: HTTP 404 Unknown session (warning)');
+    const activeClose = line(service, 'fail to close sink', { e: 'broken pipe' }, 'WARN');
+    transport.emitStderr(deleted);
+    transport.emitStderr(failedTool);
+    transport.emitStderr(activeClose);
+    await client.close();
+    const expectedClose = line(service, 'fail to close sink', { e: 'broken pipe' });
+    const badClose = line(service, 'fail to close sink', { e: 'broken pipe', error: 'I/O permission denied' });
+    transport.emitStderr(expectedClose);
+    transport.emitStderr(badClose);
+    const loggedLines = (spy: typeof debug) =>
+      spy.mock.calls.filter(([message]) => message === 'stderr').map(([, data]) => data.line);
+    expect.soft(loggedLines(debug)).toEqual([deleted, expectedClose]);
+    expect.soft(loggedLines(warn)).toEqual([activeClose]);
+    expect(loggedLines(error)).toEqual([failedTool, badClose]);
   });
 });

@@ -31,6 +31,8 @@ import {
   type JsonRpcErrorObject,
   type JsonRpcId,
 } from './protocol.js';
+import { isCodexResponseTimingLine, parseCodexResponseTiming, type CodexResponseTiming } from './response-timing.js';
+import { normalizeRustTracingLine, parseRustTracingEvent, readRustTracingField, type RustTracingEvent } from './rust-tracing.js';
 import type { Transport } from './transport.js';
 
 /**
@@ -72,18 +74,66 @@ export interface RequestProgressDeadline {
  * transport may already have handed bytes to the OS / websocket buffer.
  */
 const MAX_WRITE_FAILURE_TOMBSTONES = 128;
-// biome-ignore lint/suspicious/noControlCharactersInRegex: ESC 是 ANSI escape 序列的协议字节。
-const ANSI_ESCAPE_RE = /\x1B\[[0-?]*[ -/]*[@-~]/g;
-
 function normalizeStderrLine(line: string): string {
   if (line.length <= MAX_STDERR_LOG_CHARS) return line;
   const omitted = line.length - MAX_STDERR_LOG_CHARS;
   return `${line.slice(0, MAX_STDERR_LOG_CHARS)}... [truncated ${omitted} chars]`;
 }
 
-function classifyStderrLine(line: string): 'debug' | 'warn' | 'error' {
-  const plain = line.replace(ANSI_ESCAPE_RE, '').trim();
+const ALREADY_CLOSED_SESSION_RE =
+  /^(?:(?:unexpected server response:\s*)?(?:DELETE returned\s+)?(?:HTTP\s+)?404(?::?\s+(?:Not Found|Unknown session|Session not found))?|Unknown session|Session not found)$/i;
+const CLOSED_CONNECTION_RE =
+  /^(?:connection refused|channel closed|broken pipe|connection reset(?: by peer)?)(?: \(os error \d+\))?$/i;
+const CLOSED_SERVICE_RE = /^(?:channel closed|broken pipe)(?: \(os error \d+\))?$/i;
+
+function isBenignCodexStderrNoise(event: RustTracingEvent, closing: boolean): boolean {
+  const { target, message } = event;
+  const details = [readRustTracingField(event, 'e'), readRustTracingField(event, 'error')]
+    .filter(value => value !== undefined);
+  const matchesReasons = (prefix: RegExp, isExpected: (reason: string) => boolean): boolean => {
+    const match = prefix.exec(message);
+    if (!match) return false;
+    const inline = message.slice(match[0].length);
+    const reasons = inline ? [inline, ...details] : details;
+    return reasons.length > 0 && reasons.every(reason => typeof reason === 'string' && isExpected(reason.trim()));
+  };
+  if (target === 'codex_core::context_manager::normalize') {
+    return details.length === 0 && /^Orphan (?:function call|custom tool call|tool search) output for call id:\s*\S+/.test(message);
+  }
+  if (target === 'rmcp::transport::streamable_http_client') {
+    return matchesReasons(/^fail to delete session(?::\s*|$)/i, reason =>
+      ALREADY_CLOSED_SESSION_RE.test(reason) || (closing && CLOSED_CONNECTION_RE.test(reason))) ||
+      (details.length === 0 && (/^Server does not support delete session\b/i.test(message) ||
+        (closing && /^session cleanup timed out after\b/i.test(message))));
+  }
+  if (closing && target === 'rmcp::service') {
+    return matchesReasons(/^(?:fail to close sink|failed to close session)(?::\s*|$)/i,
+      reason => CLOSED_SERVICE_RE.test(reason));
+  }
+  if (details.length > 0) return false;
+  if (target === 'rmcp::transport::worker') {
+    return /^worker quit with reason:\s*(?:ClientClosed|Cancelled)\b/.test(message) ||
+      (closing && (
+        /^worker quit with reason:\s*(?:TransportClosed|HandlerTerminated|StreamClosed)\b/.test(message) ||
+        /^worker quit with fatal:\s*(?:Transport (?:channel |\[[^\r\n\]]+\]\s*(?:channel )?)?(?:is )?closed|Channel closed)\b/i.test(message)
+      ));
+  }
+  return closing && (target === 'codex_rmcp_client' || target.startsWith('codex_rmcp_client::')) &&
+    /^Could not schedule remote MCP server process termination on drop\b/i.test(message);
+}
+
+function classifyStderrLine(
+  plain: string,
+  event: RustTracingEvent | undefined,
+  closing: boolean,
+): 'debug' | 'warn' | 'error' {
   if (!plain) return 'debug';
+  if (event) {
+    if (isBenignCodexStderrNoise(event, closing)) return 'debug';
+    if (event.level === 'ERROR') return 'error';
+    if (event.level === 'WARN') return 'warn';
+    if (event.format === 'json') return 'debug';
+  }
   if (/\b(warn|warning)\b/i.test(plain)) return 'warn';
   if (
     /\b(error|fatal|panic|panicked|exception|unhandled|aborted|stack backtrace)\b/i.test(plain) ||
@@ -193,6 +243,7 @@ export interface AppServerClientOptions {
    */
   createTransport: () => Transport;
   logger: Logger;
+  onResponseTiming?: (timing: CodexResponseTiming) => void;
   /** 单行 NDJSON 上限, 缺省 16MB。超限触发 onProtocolError 并 close。 */
   maxLineBytes?: number;
   /**
@@ -236,6 +287,7 @@ export class AppServerClient {
   private readonly logger: Logger;
   private readonly maxLineBytes: number;
   private readonly onTransportError?: (err: Error) => void;
+  private readonly onResponseTiming?: AppServerClientOptions['onResponseTiming'];
   private readonly onAuthInvalidated?: AppServerClientOptions['onAuthInvalidated'];
   private readonly captureCredentialGeneration?: () => string | null;
   /** 单次 latch — 结构化鉴权失败只通知一次, 防 cloud_requirements 周期性 retry 刷屏。 */
@@ -272,6 +324,7 @@ export class AppServerClient {
     this.logger = opts.logger.child('codex-app-server');
     this.maxLineBytes = opts.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES;
     this.onTransportError = opts.onTransportError;
+    this.onResponseTiming = opts.onResponseTiming;
     this.onAuthInvalidated = opts.onAuthInvalidated;
     this.captureCredentialGeneration = opts.captureCredentialGeneration;
   }
@@ -509,6 +562,10 @@ export class AppServerClient {
     // - id 存在 + result 存在 → 我们 request 的 SuccessResponse
     // - id 存在 + error 存在 → 我们 request 的 ErrorResponse
     // - id 不存在 + method 存在 → Notification
+    if (msg === null || typeof msg !== 'object' || Array.isArray(msg)) {
+      this.logger.warn('invalid incoming message envelope');
+      return;
+    }
     if ('id' in msg && 'method' in msg) {
       void this.dispatchServerRequest(msg);
       return;
@@ -529,8 +586,22 @@ export class AppServerClient {
   }
 
   private handleStderrLine(line: string): void {
+    const plain = normalizeRustTracingLine(line);
+    const event = parseRustTracingEvent(plain);
+    // Even unreadable timing traces carry identifiers that must stay out of the log.
+    if (isCodexResponseTimingLine(plain, event)) {
+      const timing = event && this.onResponseTiming && parseCodexResponseTiming(event);
+      if (timing && this.onResponseTiming) {
+        try {
+          this.onResponseTiming(timing);
+        } catch {
+          this.logger.error('onResponseTiming handler threw');
+        }
+      }
+      return;
+    }
     const logLine = normalizeStderrLine(line);
-    const level = classifyStderrLine(line);
+    const level = classifyStderrLine(plain, event, this.closed);
     this.logger[level]('stderr', { line: logLine });
   }
 
