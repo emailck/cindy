@@ -16,6 +16,12 @@ export * from './interfaces/index.js';
 
 // agents
 export * from './agents/index.js';
+export {
+  claudeToolResultPathsInCommand,
+  claudeToolResultReadGuidance,
+  normalizedExistingPath,
+  parseClaudeToolResultPath,
+} from './agents/claude-code/claude-projects-fs.js';
 export * from './agents/pi/managed-command.js';
 export { evaluatePiProjectTrust, piProjectKey } from './agents/pi/project-trust.js';
 export {

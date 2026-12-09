@@ -30,6 +30,44 @@ export function isClaudeProjectKeyExact(cwd: string): boolean {
   return cwd.replace(/[^a-zA-Z0-9]/g, '-').length <= PROJECT_KEY_MAX_LENGTH;
 }
 
+/** Match the current native session and an exact project key; the reader must also check realpaths. */
+export function parseClaudeToolResultPath(
+  target: string,
+  configDirs: Iterable<string>,
+  shadowCwds: readonly string[],
+  sessionId: string | undefined,
+): { configDir: string; toolResultsDir: string; relativeFile: string } | null {
+  if (!sessionId || sessionId === '<pending>' || !path.isAbsolute(target) || target.includes('\0')) return null;
+  const separators = process.platform === 'win32' ? /[/\\]+/ : /\/+/;
+  const segments = target.slice(path.parse(target).root.length).split(separators);
+  // Inspect the raw path before path.relative can erase traversal.
+  if (segments.some(part => !part || part === '.' || part === '..'
+    || (process.platform === 'win32' && /[:<>|?*"]|[. ]$/.test(part)))) return null;
+  for (const configDir of configDirs) {
+    const projects = path.join(configDir, 'projects');
+    const relative = path.relative(projects, target);
+    if (!relative || relative.startsWith('..') || path.isAbsolute(relative)) continue;
+    const [project, session, bucket, ...file] = relative.split(path.sep);
+    if (session !== sessionId || bucket !== 'tool-results' || !file.length) continue;
+    if (!shadowCwds.some(cwd => isClaudeProjectKeyExact(cwd) && sanitizeClaudeProjectKey(cwd) === project)) continue;
+    return { configDir, toolResultsDir: path.join(projects, project, session, bucket), relativeFile: file.join(path.sep) };
+  }
+  return null;
+}
+
+/** Recognize literal quoted or bare paths for guidance only; never evaluate a shell command. */
+export function claudeToolResultPathsInCommand(command: string): string[] {
+  if (!command.includes('tool-results')) return [];
+  return [...command.matchAll(/"([^"]*)"|'([^']*)'|((?:\\ |[^\s'"`|&;()<>])+)/g)]
+    .map(([, double, single, bare]) => bare && process.platform !== 'win32'
+      ? bare.replaceAll('\\ ', ' ') : (double ?? single ?? bare)!)
+    .filter(candidate => candidate.includes('tool-results'));
+}
+
+export function claudeToolResultReadGuidance(filePath: string): string {
+  return `This Claude Code tool-result spillover file lives on the remote model host. Use the Read tool with file_path=${JSON.stringify(filePath)} (and optional offset/limit).`;
+}
+
 /** 解析 Claude CLI 配置目录下的 projects 根目录(尊重 CLAUDE_CONFIG_DIR 重定向)。 */
 export function resolveClaudeProjectsRoot(): string {
   const claudeConfigDir = process.env.CLAUDE_CONFIG_DIR ?? path.join(os.homedir(), '.claude');

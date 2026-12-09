@@ -68,6 +68,8 @@ function makeHost(
     recordOwnerUsage?: Parameters<typeof createRemoteAgentHost>[0]['recordOwnerUsage'];
     /** 任务开始时的账号是否仍是当前账号(缺省一直是)。 */
     ownerCurrent?: () => boolean;
+    controllerAuthorized?: () => boolean;
+    directGuestExecution?: Parameters<typeof createRemoteAgentHost>[0]['directGuestExecution'];
     providerAccess?: boolean;
     providerAllowed?: () => boolean;
     modelAllowed?: (model: string | undefined) => boolean;
@@ -124,7 +126,8 @@ function makeHost(
       };
       return handle;
     },
-    isControllerAuthorized: () => true,
+    isControllerAuthorized: () => options.controllerAuthorized?.() ?? true,
+    directGuestExecution: options.directGuestExecution,
     controllerTrust: (controller) => (controller === GUEST ? 'guest' : 'owner'),
     ...(options.providerAccess === false ? {} : {
       providerAccess: {
@@ -188,6 +191,139 @@ beforeEach(() => {
 
 afterEach(() => {
   fs.rmSync(root, { recursive: true, force: true });
+});
+
+// b84cfa1e02, unit: use the real host HTTP handler with an in-memory tunnel.
+// Startup and usage tests do not cover a provider-local Read or its isolation.
+it('reads only the current Claude spillover through the run HTTP handler', async () => {
+  const activity = new TunnelLinkActivity();
+  let http!: runTunnel.TunnelHandlers['http'];
+  const tunnel = vi.spyOn(runTunnel, 'createRunTunnel').mockImplementation(async handlers => {
+    http = handlers.http;
+    return {
+      url: 'http://127.0.0.1:1', token: 'fixture-only',
+      sendWs() {}, closeWs() {}, linkActivity: () => activity.snapshot(), async close() {},
+    };
+  });
+  const sid = '61dc8e39-f7ba-44b4-a82a-f801d672d891';
+  let spillDir!: string;
+  let config!: string;
+  let otherProject!: string;
+  let otherSession!: string;
+  let ownerCurrent = true;
+  let controllerAuthorized = true;
+  let delegated = true;
+  const host = makeHost([], {
+    ownerCurrent: () => ownerCurrent,
+    controllerAuthorized: () => controllerAuthorized,
+    directGuestExecution: {
+      ownerScope: () => 'owner',
+      allocate: async () => null, status() {}, async release() {}, switch: async () => ({}),
+      sessionAllowed: () => delegated, sessionDelegated: () => true, usage() {},
+      delegate: async () => false, forget: () => false,
+    },
+    async startNative(input) {
+      config = input.guestHome!;
+      const options = hostedStartOptions(input);
+      options.deviceHosted?.onClaudeConfigDir?.(config);
+      const key = options.workingDir.replace(/[^a-zA-Z0-9]/g, '-');
+      spillDir = path.join(config, 'projects', key, sid, 'tool-results');
+      otherProject = path.join(config, 'projects', 'different-project', sid, 'tool-results', 'spill.txt');
+      otherSession = path.join(config, 'projects', key, 'other-session', 'tool-results', 'spill.txt');
+      const handle: AgentSessionHandle = {
+        id: sid, requestSessionId: sid, agentKind: input.kind, model: input.options.model,
+        async send() {}, async steer() {}, async abort() {}, async close() {},
+        events: () => ({ [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) }),
+        getUsageSnapshot: () => ({ tokenUsage: 0, contextTokens: 0, contextWindow: 0, costUsd: 0 }),
+        setInteractionResolver() {},
+      };
+      return handle;
+    },
+  });
+  const request = (name: string, args: Record<string, unknown>, requestPath = '/mcp/cindy_exec') =>
+    ({ method: 'POST', path: requestPath, headers: [], body: Buffer.from(JSON.stringify({
+      jsonrpc: '2.0', id: 'spill', method: 'tools/call', params: { name, arguments: args },
+    })) });
+  const send = (req: runTunnel.TunnelHttpRequest) => http(req, new AbortController().signal);
+  let cursor = 0;
+  async function withController(req: runTunnel.TunnelHttpRequest) {
+    let reply: runTunnel.TunnelHttpResponse | undefined;
+    const result = send(req).then(response => { reply = response; });
+    await vi.waitFor(async () => {
+      if (reply) return;
+      const poll = await host.handle(GUEST, { op: 'poll', runs: [{ runId: RUN_1, cursor }], waitMs: 0 }) as {
+        runs: Array<{ cursor: number; data?: string }>;
+      };
+      cursor = poll.runs[0]!.cursor;
+      const rows = Buffer.from(poll.runs[0]?.data ?? '', 'base64').toString().trim().split('\n').filter(Boolean);
+      const forwarded = rows.map(row => JSON.parse(row)).find(row => row.t === 'request');
+      if (forwarded) {
+        expect(forwarded.request).toMatchObject({ method: req.method, path: req.path, body: req.body!.toString('base64') });
+        await host.handle(GUEST, { op: 'reply', runId: RUN_1, requestId: forwarded.requestId, payload: {
+          json: { type: 'http', status: 404, headers: [], body: b64('controller ENOENT') },
+        } });
+      }
+      expect(reply).toBeDefined();
+    }, { interval: 5 });
+    await result;
+    return reply!;
+  }
+  const text = (reply: runTunnel.TunnelHttpResponse) => JSON.parse(reply.body!.toString()).result.content[0].text;
+  try {
+    await host.handle(GUEST, { op: 'open', runId: RUN_1, agentKind: 'claude-code', payload: { json: openPayload('spill-task') } });
+    await waitForStarted(host, GUEST, RUN_1);
+    const spill = path.join(spillDir, 'spill.txt');
+    for (const file of [spill, otherProject, otherSession]) {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, 'first\r\nsecond\r\nthird');
+    }
+    const read = request('Read', { file_path: spill, offset: 2, limit: 1 });
+    const local = await withController(read);
+    expect(local.status).toBe(200);
+    expect(text(local)).toBe('2\tsecond');
+    expect(text(await withController(request('Bash', { command: `head "${spill}"` })))).toContain('Use the Read tool');
+    const traversal = `${spillDir}${path.sep}..${path.sep}tool-results${path.sep}spill.txt`;
+    for (const req of [
+      ...[otherProject, otherSession, traversal].map(file_path => request('Read', { file_path })),
+      request('Write', { file_path: spill, content: 'changed' }),
+      request('Bash', { command: `head "${otherSession}"` }),
+      request('Read', { file_path: spill }, '/mcp/other'),
+    ]) expect((await withController(req)).status).toBe(404);
+    expect(fs.readFileSync(spill, 'utf8')).toBe('first\r\nsecond\r\nthird');
+    const outside = path.join(root, 'outside');
+    const link = path.join(spillDir, 'linked');
+    fs.mkdirSync(outside);
+    fs.writeFileSync(path.join(outside, 'secret.txt'), 'outside spill directory');
+    fs.symlinkSync(outside, link, process.platform === 'win32' ? 'junction' : 'dir');
+    expect(text(await withController(request('Read', { file_path: path.join(link, 'secret.txt') })))).toContain('Access denied');
+    expect(text(await withController(request('Read', { file_path: link })))).toContain('Access denied');
+    const subdir = path.join(spillDir, 'subdir');
+    fs.mkdirSync(subdir);
+    expect(text(await withController(request('Read', { file_path: subdir })))).toContain('non-file');
+    const realOpen = fs.promises.open;
+    const open = vi.spyOn(fs.promises, 'open').mockImplementation(async (...args) => {
+      const handle = await realOpen(...args);
+      if (args[0] === spill) delegated = false;
+      return handle;
+    });
+    try {
+      expect(text(await send(read))).toContain('no longer authorized');
+    } finally {
+      open.mockRestore();
+      delegated = true;
+    }
+    controllerAuthorized = false;
+    expect(text(await send(read))).toContain('no longer authorized');
+    controllerAuthorized = true;
+    ownerCurrent = false;
+    expect(text(await send(read))).toContain('no longer authorized');
+    ownerCurrent = true;
+    await host.handle(GUEST, { op: 'close', runId: RUN_1, mode: 'close', reason: 'navigation' });
+    await expect(send(read)).rejects.toThrow('task has ended');
+  } finally {
+    await host.dispose();
+    tunnel.mockRestore();
+  }
 });
 
 function nativeUsageDeps(): AgentDeps {

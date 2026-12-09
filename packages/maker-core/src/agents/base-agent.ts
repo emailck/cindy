@@ -1839,6 +1839,8 @@ export interface DeviceHostedSession {
    * 不提供时按固定上限。
    */
   linkActivity?: () => DeviceHostedLinkActivity;
+  /** In-process only: records the local config directory used by hosted Claude. */
+  onClaudeConfigDir?: (configDir: string) => void;
 }
 
 /**

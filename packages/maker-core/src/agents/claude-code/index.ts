@@ -177,7 +177,13 @@ import {
 } from '../credential-mode.js';
 import { repairForkedClaudeSessionJsonl, type RepairForkedClaudeJsonlResult } from './fork-jsonl-repair.js';
 import { ensureClaudeTranscriptInWorkingDir } from './transcript-relocation.js';
-import { findClaudeSessionJsonl } from './claude-projects-fs.js';
+import {
+  claudeToolResultPathsInCommand,
+  claudeToolResultReadGuidance,
+  findClaudeSessionJsonl,
+  normalizedExistingPath,
+  parseClaudeToolResultPath,
+} from './claude-projects-fs.js';
 import { normalizeClaudeSessionJsonlToolIds } from './jsonl-tool-id-normalize.js';
 import { isClaudeResumeSessionNotFound } from './invalid-resume.js';
 import { translateSdkMessage, newRuntimeState, type TurnState, type RuntimeState } from './translator.js';
@@ -1577,6 +1583,28 @@ export class ClaudeCodeAgent extends BaseAgent {
       // 拿到这份 env 之后做 —— 扫描需要 env 里的 CLAUDE_CONFIG_DIR 才能找对目录。
       subagentModel: null,
     });
+    const shadowCwds = hosted
+      ? [path.resolve(opts.workingDir), await normalizedExistingPath(path.resolve(opts.workingDir))]
+      : [];
+    const hostedConfigDirs = new Set<string>();
+    const recordHostedClaudeConfigDir = (configDir: string) => {
+      if (!hosted || hostedConfigDirs.has(configDir)) return;
+      hostedConfigDirs.add(configDir);
+      hosted.onClaudeConfigDir?.(configDir);
+    };
+    if (hosted) {
+      const dir = env.CLAUDE_CONFIG_DIR ?? process.env.CLAUDE_CONFIG_DIR;
+      const configDir = dir ? path.resolve(opts.workingDir, dir) : path.join(os.homedir(), '.claude');
+      recordHostedClaudeConfigDir(configDir);
+      hostedConfigDirs.add(await normalizedExistingPath(configDir));
+    }
+    const isHostedToolResult = (target: unknown) => typeof target === 'string'
+      && parseClaudeToolResultPath(target, hostedConfigDirs, shadowCwds, sdkSessionId) !== null;
+    const hostedBashGuidance = (command: unknown) => {
+      if (typeof command !== 'string') return undefined;
+      const target = claudeToolResultPathsInCommand(command).find(isHostedToolResult);
+      return target ? claudeToolResultReadGuidance(target) : undefined;
+    };
 
     // 「Subagent 模型」设置的默认值语义(见 subagent-model-default.ts):
     // 平台的 CLAUDE_CODE_SUBAGENT_MODEL 是最高优先级**强制覆盖**,会静默盖掉用户手写
@@ -2093,6 +2121,17 @@ export class ClaudeCodeAgent extends BaseAgent {
           // 参数化规则(Bash(git diff:*) 之类)要按本次命令判范围，不能当成整个工具放行。
           const toolInput = pre.tool_input as Record<string, unknown> | undefined;
           const command = typeof toolInput?.command === 'string' ? toolInput.command : undefined;
+          const spilloverDenial = builtin === 'Bash' ? hostedBashGuidance(command) : undefined;
+          if (spilloverDenial) {
+            return {
+              continue: true,
+              hookSpecificOutput: {
+                hookEventName: 'PreToolUse' as const,
+                permissionDecision: 'deny' as const,
+                permissionDecisionReason: spilloverDenial,
+              },
+            };
+          }
           if (builtin && pre.agent_id && pre.agent_type
             && !deviceHostedSubagentAllows(pre.agent_type, builtin, await loadHostedAgentRules(),
               command !== undefined ? { command } : undefined)) {
@@ -2823,7 +2862,7 @@ export class ClaudeCodeAgent extends BaseAgent {
       const readRoots = [hosted.workingDir, ...mutableExtraDirs, ...mutableWritableDirs];
       switch (builtin) {
         case 'Read':
-          return hostedInside(input.file_path, readRoots);
+          return hostedInside(input.file_path, readRoots) || isHostedToolResult(input.file_path);
         case 'BashOutput':
         case 'KillShell':
           return true;
@@ -2859,6 +2898,8 @@ export class ClaudeCodeAgent extends BaseAgent {
       const builtin = deviceHostedBuiltinToolName(toolName);
       if (!builtin) return canUseTool(toolName, input, options);
       const record = (input ?? {}) as Record<string, unknown>;
+      const spilloverDenial = builtin === 'Bash' ? hostedBashGuidance(record.command) : undefined;
+      if (spilloverDenial) return { behavior: 'deny', message: spilloverDenial };
       if (
         mutablePermissionMode !== 'bypassPermissions'
         && !isPlanToolBlocked(builtin)
@@ -4471,8 +4512,11 @@ export class ClaudeCodeAgent extends BaseAgent {
           env,
           ...(this.deps.registerLocalAgentProcess || this.deps.trackCcDebugFile
             ? {
-                spawnClaudeCodeProcess: (spawnOptions) =>
-                  spawnObservedClaudeProcess({
+                spawnClaudeCodeProcess: (spawnOptions) => {
+                  if (hosted && spawnOptions.env.CLAUDE_CONFIG_DIR) {
+                    recordHostedClaudeConfigDir(path.resolve(opts.workingDir, spawnOptions.env.CLAUDE_CONFIG_DIR));
+                  }
+                  return spawnObservedClaudeProcess({
                     spawnOptions,
                     registerProcess: (pid) =>
                       this.deps.registerLocalAgentProcess?.({
@@ -4499,7 +4543,8 @@ export class ClaudeCodeAgent extends BaseAgent {
                         log.info('Claude Code SDK process exited', details);
                       }
                     },
-                  }),
+                  });
+                },
               }
             : {}),
           // 订阅 token 到期续命回调 —— 仅当本次 spawn 实际注入了订阅 OAuth token

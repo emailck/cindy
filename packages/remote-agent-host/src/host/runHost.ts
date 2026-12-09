@@ -117,6 +117,7 @@ import {
   type RemoteAgentControllerTrust,
 } from './guestIsolation';
 import { createRunTunnel, type RunTunnel, type TunnelHttpRequest, type TunnelHttpResponse } from './tunnel';
+import { createProviderToolResultsInterceptor } from './providerToolResults.js';
 import { hostSessionIdFor } from './sessionIdentity.js';
 export { hostSessionIdFor } from './sessionIdentity.js';
 
@@ -186,6 +187,7 @@ export interface HostedStartInput {
    * 分享删除时整体清理。只对受邀者提供。
    */
   guestHome?: string;
+  onClaudeConfigDir?: (configDir: string) => void;
   /**
    * 受邀者任务的供应商边界(只对受邀者提供)：任务只能经这个供应商出站。routeToken 是本机 proxy
    * 认出这条任务请求的令牌，modelIds 是该供应商为本 Agent 提供的模型。
@@ -1569,6 +1571,16 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
       // 虚拟工作区里注定不存在的路径查询由本机直接回答，不再逐条跨设备往返(见 execServerShortcut)。
       const shortcut = payload.virtualWorkspace ? createExecServerShortcut(shortcutLayout) : null;
       execServerStats.shortcutEnabled = shortcut !== null;
+      const claudeConfigDirs = new Set<string>();
+      const toolResults = run.kind === 'claude-code'
+        ? createProviderToolResultsInterceptor({
+            shadowDir,
+            configDirs: claudeConfigDirs,
+            sessionId: () => run.handle?.requestSessionId,
+            isAuthorized: () => !run.closing && deps.isOwnerCurrent(run.owner)
+              && deps.isControllerAuthorized(run.controller) && delegatedRunAllowed(run),
+          })
+        : null;
       const execConns = new Set<string>();
       const tunnel = await timing.measure('tunnel-prepare', () =>
         createRunTunnel({
@@ -1597,6 +1609,10 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
               }
               const denial = !allowed && typeof model === 'string' ? run.guestRoute?.modelDenial?.(model) : null;
               return { status: 200, headers: [['content-type', 'application/json']], body: Buffer.from(JSON.stringify({ allowed, ...(denial ? { code: denial.code } : {}) })) };
+            }
+            if (toolResults && !run.closing && !signal.aborted) {
+              const response = await toolResults(request, signal);
+              if (response) return response;
             }
             return reverseHttp(run, request, signal);
           },
@@ -1729,6 +1745,9 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
           tunnel: { url: tunnel.url, token: tunnel.token, linkActivity: () => tunnel.linkActivity() },
           mcpServers: payload.mcpServers,
           ...(controllerManagedSkills ? { controllerManagedSkills } : {}),
+          ...(toolResults ? { onClaudeConfigDir: (dir: string) => {
+            if (path.isAbsolute(dir)) claudeConfigDirs.add(dir);
+          } } : {}),
           ...(payload.options.localApplication ? { localApplicationStorage: path.join(guestHomeFor(guestScopeOf(run.controller, run.relayKey)),
             'local-applications', payload.options.localApplication.storageKey, run.kind) } : {}),
           ...(run.trust === 'guest' ? { guest: true, ...(guestHome ? { guestHome } : {}), ...(guestProvider ? { guestProvider } : {}) } : {}),

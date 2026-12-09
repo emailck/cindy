@@ -8,6 +8,7 @@ import { promises as fs } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 
+import type { CanUseTool } from '@anthropic-ai/claude-agent-sdk';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -79,6 +80,9 @@ type CapturedHook = (input: Record<string, unknown>, toolUseId: string | undefin
 }>;
 
 interface CapturedOptions {
+  cwd: string;
+  sessionId?: string;
+  canUseTool: CanUseTool;
   plugins?: Array<{ type: string; path: string }>;
   systemPrompt?: { append?: string };
   settings?: {
@@ -140,8 +144,9 @@ async function startHostedSession(
     ghostRosterSnapshot?: string;
     mcpServers?: string[];
     controllerManagedSkills?: { claudePluginRoots: string[] };
+    onClaudeConfigDir?: (dir: string) => void;
   } = {},
-): Promise<{ options: CapturedOptions; sessionRoot: string }> {
+) {
   const configDir = await makeTempDir();
   process.env.CLAUDE_CONFIG_DIR = configDir;
   const sessionRoot = path.join(await makeTempDir(), 'workspaces', 'c1', 's1');
@@ -196,6 +201,7 @@ async function startHostedSession(
     mcpServers: overrides.mcpServers ?? [],
     mirrorRoot,
     ...(guest ? { guest: true } : {}),
+    ...(overrides.onClaudeConfigDir ? { onClaudeConfigDir: overrides.onClaudeConfigDir } : {}),
     ...(guest && overrides.guestProvider !== null ? { guestProvider: overrides.guestProvider ?? GUEST_PROVIDER } : {}),
     ...(overrides.controllerManagedSkills ? { controllerManagedSkills: overrides.controllerManagedSkills } : {}),
   };
@@ -211,8 +217,35 @@ async function startHostedSession(
   liveHandles.push(handle);
   const options = sdkMock.query.mock.calls.at(-1)?.[0]?.options as CapturedOptions | undefined;
   if (!options) throw new Error('expected sdk query options');
-  return { options, sessionRoot };
+  return { options, sessionRoot, handle, configDir };
 }
+
+// b84cfa1e02, unit (fake SDK): existing guest tests cover isolation, not the
+// SDK callbacks for an overflow Read outside the shadow workspace.
+it('allows the hosted Claude spillover Read without prompting', async () => {
+  const onClaudeConfigDir = vi.fn();
+  const { options, configDir, handle } = await startHostedSession(true, { onClaudeConfigDir });
+  const confirm = vi.fn(async () => ({ kind: 'permission' as const, behavior: 'deny' as const }));
+  handle.setInteractionResolver(confirm);
+  const key = options.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const file_path = path.join(configDir, 'projects', key, options.sessionId!, 'tool-results', 'spill.txt');
+  await expect(options.canUseTool('mcp__cindy_exec__Read', { file_path }, {
+    signal: new AbortController().signal, toolUseID: 'read-spill', requestId: 'read-spill',
+  })).resolves.toMatchObject({ behavior: 'allow' });
+  expect(confirm).not.toHaveBeenCalled();
+  expect(onClaudeConfigDir).toHaveBeenCalledWith(configDir);
+});
+
+it('guides hosted Claude from Bash to Read only for its own spillover', async () => {
+  const { options, configDir } = await startHostedSession(true);
+  const key = options.cwd.replace(/[^a-zA-Z0-9]/g, '-');
+  const command = (sid: string) =>
+    `head "${path.join(configDir, 'projects', key, sid, 'tool-results', 'spill.txt')}"`;
+  expect(await preToolUseDenial(options, 'mcp__cindy_exec__Bash', { command: command(options.sessionId!) }))
+    .toContain('Use the Read tool');
+  expect(await preToolUseDenial(options, 'mcp__cindy_exec__Bash', { command: command('other-session') }))
+    .toBeNull();
+});
 
 afterEach(async () => {
   await Promise.all(liveHandles.splice(0).map((handle) => handle.close()));
