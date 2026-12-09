@@ -275,7 +275,7 @@ describe('claude generation pause boundaries', () => {
     translateSdkMessage(
       {
         type: 'assistant',
-        message: { content: [{ type: 'text', text: 'done' }] },
+        message: { content: [{ type: 'text', text: 'done' }], usage: { input_tokens: 10, output_tokens: 40 } },
       },
       queue,
       ctx,
@@ -386,6 +386,43 @@ describe('claude generation pause boundaries', () => {
           complete: true,
         },
       ],
+    });
+  });
+
+  it('meters the final cache split once despite provisional assistant and replayed stream frames', async () => {
+    const ctx = createTranslatorCtx();
+    const queue = createAsyncQueue<AgentEvent>();
+    const send = (message: object) => translateSdkMessage(message, queue, ctx);
+    const stream = (event: object) => send({ type: 'stream_event', event });
+    const estimate = { input_tokens: 183_375, cache_read_input_tokens: 0, cache_creation_input_tokens: 60 };
+    const start = { type: 'message_start', message: { id: 'cached', usage: {
+      ...estimate, cache_creation: { ephemeral_1h_input_tokens: 40 },
+    } } };
+    const usage = { input_tokens: 11_744, output_tokens: 4_091, cache_read_input_tokens: 201_010,
+      cache_creation_input_tokens: 20, cache_creation: { ephemeral_1h_input_tokens: 0 } };
+    stream(start);
+    send({ type: 'assistant', message: {
+      id: 'cached', usage: { ...estimate, output_tokens: 3 }, content: [{ type: 'text', text: 'ok' }],
+    } });
+    stream({ type: 'message_delta', usage: { output_tokens: 3 } });
+    const live = ctx.tracker.getRequestMetering().models;
+    stream({ type: 'message_delta', usage });
+    stream({ type: 'message_stop' });
+    stream(start);
+    stream({ type: 'message_delta', usage: { input_tokens: 183_375 } });
+    stream({ type: 'message_delta', usage });
+    const expected = { inputTokens: 11_744, cacheReadTokens: 201_010, outputTokens: 4_091, cacheCreateTokens: 20 };
+    expect(ctx.tracker.snapshot().contextTokens).toBe(212_774);
+    expect(live).toEqual([expect.objectContaining({ inputTokens: 0, cacheCreateTokens: 0, outputTokens: 3 })]);
+    expect(ctx.tracker.getCacheStats().session).toMatchObject({ uncachedInput: 11_744, read: 201_010, apiCalls: 1 });
+    send({ type: 'result', result: 'ok', usage });
+    queue.end();
+    const events: AgentEvent[] = [];
+    for await (const event of queue) events.push(event);
+    expect(events.find(event => event.type === 'done')?.data).toMatchObject({
+      usageSegmentsComplete: true,
+      usageSegments: [{ ...expected, cacheCreate1hTokens: 0 }],
+      requestUsage: { models: [expected] },
     });
   });
 

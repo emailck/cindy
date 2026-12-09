@@ -3353,7 +3353,9 @@ export class ClaudeCodeAgent extends BaseAgent {
       usageTracker.beginTurn();
       resetClaudeGenerationTiming(runtimeState.generation);
       runtimeState.activeUsageSegmentByParent.clear();
-      runtimeState.childUsageSegmentByRequest.clear();
+      runtimeState.usageSegmentByRequest.clear();
+      turnState.streamedMainOutput?.clear();
+      turnState.mainAssistantCachePresence = undefined;
       runtimeState.mainOpenRequest = null;
       runtimeState.activeUsagePriceVariantByParent.clear();
       runtimeState.pendingUsagePriceVariantByParent.clear();
@@ -4740,7 +4742,8 @@ export class ClaudeCodeAgent extends BaseAgent {
       const totals = usageTracker.getTurnUsage();
       usageTracker.endTurn();
       runtimeState.activeUsageSegmentByParent.clear();
-      runtimeState.childUsageSegmentByRequest.clear();
+      runtimeState.usageSegmentByRequest.clear();
+      turnState.streamedMainOutput?.clear();
       return {
         ...data,
         usage: {

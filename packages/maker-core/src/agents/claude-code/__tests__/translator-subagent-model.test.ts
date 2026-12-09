@@ -61,6 +61,62 @@ async function collect(queue: ReturnType<typeof createAsyncQueue<AgentEvent>>): 
   return events;
 }
 
+describe('Claude Code request context at settlement', () => {
+  it.each([
+    { name: 'missing cache read', input: 27, fields: { cache_creation_input_tokens: 10 }, turns: 1, context: 537 },
+    { name: 'zero input after a previous result', input: 0, fields: {}, turns: 1, context: 500 },
+    { name: 'explicit zero read', input: 27, fields: { cache_read_input_tokens: 0 }, turns: 1, context: 37 },
+    { name: 'ambiguous request count', input: 27, fields: {}, turns: undefined, context: 27 },
+  ])('completes only attributable missing cache counters: $name', async ({ input, fields, turns, context }) => {
+    const ctx = createCtx();
+    const queue = createAsyncQueue<AgentEvent>();
+    const send = (msg: unknown) => translateSdkMessage(msg, queue, ctx);
+    send({ type: 'result', result: 'earlier', usage: {
+      input_tokens: 100, output_tokens: 5, cache_read_input_tokens: 1,
+    } });
+    const observed = { input_tokens: input, output_tokens: 1, ...fields };
+    send({ type: 'assistant', message: { id: 'current', usage: observed, content: [{ type: 'text', text: 'ok' }] } });
+    const usage = { input_tokens: input, output_tokens: 1, cache_read_input_tokens: 500,
+      cache_creation_input_tokens: input === 0 ? 0 : 10 };
+    send({ type: 'result', result: 'ok', num_turns: turns, usage });
+    const events = await collect(queue);
+    expect(events.findLast(event => event.type === 'status')?.data).toMatchObject({ contextTokens: context });
+    expect(events.findLast(event => event.type === 'done')?.data).toMatchObject({
+      usage,
+      requestUsage: { models: [{
+        model: 'claude-opus-4-6', inputTokens: input, outputTokens: 1, cacheReadTokens: 0,
+        cacheCreateTokens: 'cache_creation_input_tokens' in fields ? fields.cache_creation_input_tokens : 0,
+      }] },
+    });
+  });
+
+  it.each([
+    { name: 'assistant envelopes followed by one streamed request', streamed: true, child: false, context: 320 },
+    { name: 'child usage with no known main prompt', streamed: false, child: true, context: 0 },
+  ])('does not use the aggregate as context: $name', async ({ streamed, child, context }) => {
+    const ctx = createCtx();
+    const queue = createAsyncQueue<AgentEvent>();
+    const send = (msg: unknown) => translateSdkMessage(msg, queue, ctx);
+    const usage = { input_tokens: 100, output_tokens: 1, cache_read_input_tokens: 200 };
+    if (child) {
+      send({ type: 'assistant', parent_tool_use_id: 'tool-child', message: {
+        id: 'child', usage, content: [{ type: 'text', text: 'child output' }],
+      } });
+    }
+    if (streamed) {
+      send({ type: 'assistant', message: { id: 'earlier', usage } });
+      const last = { ...usage, input_tokens: 120 };
+      send({ type: 'stream_event', event: { type: 'message_start', message: { id: 'latest', usage: last } } });
+      send({ type: 'stream_event', event: { type: 'message_delta', usage: last } });
+    }
+    const aggregate = streamed ? { input_tokens: 220, output_tokens: 2, cache_read_input_tokens: 400 } : usage;
+    send({ type: 'result', result: 'ok', usage: aggregate });
+    const events = await collect(queue);
+    expect(events.findLast(event => event.type === 'status')?.data).toMatchObject({ contextTokens: context });
+    expect(events.find(event => event.type === 'done')?.data).toMatchObject({ usage: aggregate });
+  });
+});
+
 describe('Claude Code assistant text streaming contract', () => {
   it.each([
     ['envelope', ''], ['stream', ''],

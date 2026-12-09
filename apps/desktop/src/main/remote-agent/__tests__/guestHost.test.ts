@@ -459,13 +459,14 @@ describe('native guest usage ledger', () => {
 
   // 7c48fd129a, unit (fake SDK and tunnel): a resumed SDK can omit child stream
   // frames or its result. Check the sharer's per-model rows through the real host.
-  it.each(['complete only', 'streamed and complete', 'SDK alias'] as const)(
+  it.each(['complete only', 'streamed and complete', 'SDK alias', 'final cache split'] as const)(
     'Claude bills the child request once (%s)', async (mode) => {
       const rootModel = 'claude-opus-4-6';
       const childModel = 'claude-haiku-4-5';
       const nativeId = 'c4b628ae-b521-4264-8e6c-9dd8b56b7cf7';
       const parent = 'toolu_child';
-      const alias = mode === 'SDK alias';
+      const corrected = mode === 'final cache split';
+      const alias = mode === 'SDK alias' || corrected;
       const rootUsage = { input_tokens: 25, output_tokens: 4, cache_read_input_tokens: 50, cache_creation_input_tokens: 0 };
       const childUsage = { input_tokens: 12, output_tokens: 8, cache_read_input_tokens: 3, cache_creation_input_tokens: 2 };
       const sdkModel = (usage: typeof rootUsage) => ({
@@ -485,8 +486,19 @@ describe('native guest usage ledger', () => {
         async *[Symbol.asyncIterator]() {
           yield { type: 'system', subtype: 'init', session_id: nativeId };
           await prompt[Symbol.asyncIterator]().next();
-          yield start(null, 'msg_root', rootModel, rootUsage);
+          const provisional = corrected ? { ...rootUsage, input_tokens: 250, cache_read_input_tokens: 0 } : rootUsage;
+          yield start(null, 'msg_root', rootModel, provisional);
+          if (corrected) {
+            yield {
+              type: 'assistant', parent_tool_use_id: null,
+              message: { id: 'msg_root', model: rootModel, content: [{ type: 'text', text: 'main output' }], usage: provisional },
+            };
+          }
           yield delta(null, rootUsage);
+          if (corrected) {
+            yield start(null, 'msg_root', rootModel, provisional);
+            yield delta(null, rootUsage);
+          }
           if (mode !== 'complete only') {
             yield start(parent, 'msg_child', childModel, childUsage);
             yield delta(parent, { ...childUsage, output_tokens: 5 });
@@ -526,6 +538,12 @@ describe('native guest usage ledger', () => {
         ]));
         expect(h.rows().reduce((sum, row) => sum + row.outputTokens, 0)).toBe(12);
         expect(h.rows().reduce((sum, row) => sum + row.turns, 0)).toBe(1);
+        if (corrected) {
+          expect(h.rows().reduce((sum, row) => sum + row.inputTokens, 0)).toBe(37);
+          expect(h.rows().reduce((sum, row) => sum + row.cacheReadTokens, 0)).toBe(53);
+          expect(h.rows().reduce((sum, row) => sum + row.cacheCreateTokens, 0)).toBe(2);
+          expect(handle.getUsageSnapshot().contextTokens).toBe(75);
+        }
         if (!alias) {
           expect(handle.getUsageSnapshot().contextTokens).toBe(75);
           const done = (await h.events()).trim().split('\n').map(line => JSON.parse(line))

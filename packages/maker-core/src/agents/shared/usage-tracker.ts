@@ -46,12 +46,31 @@ export interface UsageSegment {
   cacheReadTokens?: number;
   /** 写入缓存的 token (Anthropic cache_creation_input_tokens) */
   cacheCreateTokens?: number;
+  /** Subset of cache writes with a one-hour TTL. */
+  cacheCreate1hTokens?: number;
   /** Provider diagnostic subset; never add this to outputTokens again. */
   reasoningTokens?: number;
   /** Provider-reported request cost, used only on routes where that value is authoritative. */
   costUsd?: number;
   /** Upstream emitted a terminal request usage frame covering every token bucket. */
   complete?: boolean;
+}
+
+const promptFields = ['inputTokens', 'cacheReadTokens', 'cacheCreateTokens', 'cacheCreate1hTokens'] as const;
+type ConfirmedPrompt = Partial<Pick<UsageSegment, typeof promptFields[number]>>;
+
+function promptDifference(current: ConfirmedPrompt, previous: ConfirmedPrompt) {
+  return {
+    inputTokens: (current.inputTokens ?? 0) - (previous.inputTokens ?? 0),
+    cacheReadTokens: (current.cacheReadTokens ?? 0) - (previous.cacheReadTokens ?? 0),
+    cacheCreateTokens: (current.cacheCreateTokens ?? 0) - (previous.cacheCreateTokens ?? 0),
+  };
+}
+
+function boundCacheWriteSplit(segment: UsageSegment): void {
+  if (segment.cacheCreate1hTokens !== undefined) {
+    segment.cacheCreate1hTokens = Math.min(segment.cacheCreate1hTokens, segment.cacheCreateTokens ?? 0);
+  }
 }
 
 export class RequestUsageTracker {
@@ -94,6 +113,8 @@ export class UsageTracker {
   // the same turn lifecycle as currentTurn and is copied before exposure.
   private currentTurnSegments: UsageSegment[] = [];
   private currentTurnSegmentIndex = new Map<string, number>();
+  private confirmedStreamPrompts = new Map<string, ConfirmedPrompt>();
+  private lastContextSegmentIndex = -1;
 
   // ── 最后一次 API call 快照 ─────────────────────────────────────────────────
   // 用于 contextTokens (圆环): 反映"自动压缩后真实 context 占用",而非整 turn 累计。
@@ -145,16 +166,35 @@ export class UsageTracker {
    * Merge split frames for one provider request. Claude commonly reports the
    * input/cache side at message_start and output at message_delta; some
    * compatible endpoints repeat input/cache on both frames. Field-wise max
-   * preserves the final request snapshot without double counting repeats.
+   * avoids double counting repeats. A final stream snapshot can replace a
+   * provisional prompt; only confirmed prompt counters reach live metering.
    */
-  upsertApiCallUsage(segmentId: string, usage: UsageSegment, { updateContext = true } = {}): void {
+  upsertApiCallUsage(
+    segmentId: string,
+    usage: UsageSegment,
+    { updateContext = true, streamPrompt }: { updateContext?: boolean; streamPrompt?: 'provisional' | 'final' } = {},
+  ): void {
     if (!segmentId) {
       this.appendUsageSegment(usage, updateContext);
       return;
     }
     const existingIndex = this.currentTurnSegmentIndex.get(segmentId);
+    const previousPrompt = this.confirmedStreamPrompts.get(segmentId);
+    let confirmed = previousPrompt;
+    if (streamPrompt && (existingIndex === undefined || previousPrompt)) {
+      confirmed = { ...previousPrompt };
+      if (streamPrompt === 'final') {
+        for (const field of promptFields) {
+          const value = usage[field];
+          if (value !== undefined && Number.isFinite(value) && value >= 0) {
+            confirmed[field] = Math.max(previousPrompt?.[field] ?? 0, value);
+          }
+        }
+      }
+      this.confirmedStreamPrompts.set(segmentId, confirmed);
+    }
     if (existingIndex === undefined) {
-      this.appendUsageSegment({ ...usage, id: segmentId }, updateContext);
+      this.appendUsageSegment({ ...usage, ...confirmed, id: segmentId }, updateContext, confirmed);
       return;
     }
     const existing = this.currentTurnSegments[existingIndex]!;
@@ -171,45 +211,37 @@ export class UsageTracker {
       outputTokens: Math.max(existing.outputTokens, usage.outputTokens),
       cacheReadTokens: Math.max(existing.cacheReadTokens ?? 0, usage.cacheReadTokens ?? 0),
       cacheCreateTokens: Math.max(existing.cacheCreateTokens ?? 0, usage.cacheCreateTokens ?? 0),
+      ...(existing.cacheCreate1hTokens !== undefined || usage.cacheCreate1hTokens !== undefined
+        ? { cacheCreate1hTokens: Math.max(existing.cacheCreate1hTokens ?? 0, usage.cacheCreate1hTokens ?? 0) }
+        : {}),
       reasoningTokens: Math.max(existing.reasoningTokens ?? 0, usage.reasoningTokens ?? 0),
       costUsd: Math.max(existing.costUsd ?? 0, usage.costUsd ?? 0),
       ...(existing.complete !== undefined || usage.complete !== undefined
         ? { complete: existing.complete === true || usage.complete === true }
         : {}),
+      ...confirmed,
     };
+    if (confirmed) boundCacheWriteSplit(merged);
     this.currentTurnSegments[existingIndex] = merged;
+    const delta = { ...promptDifference(merged, existing), outputTokens: merged.outputTokens - existing.outputTokens };
     this.requestMeter.ingest({
       model: merged.model,
-      inputTokens: merged.inputTokens - existing.inputTokens,
-      outputTokens: merged.outputTokens - existing.outputTokens,
-      cacheReadTokens: (merged.cacheReadTokens ?? 0) - (existing.cacheReadTokens ?? 0),
-      cacheCreateTokens: (merged.cacheCreateTokens ?? 0) - (existing.cacheCreateTokens ?? 0),
+      ...delta,
+      ...(confirmed && promptDifference(confirmed, previousPrompt ?? {})),
     });
-    this.applyUsageDelta(
-      {
-        inputTokens: merged.inputTokens - existing.inputTokens,
-        outputTokens: merged.outputTokens - existing.outputTokens,
-        cacheReadTokens: (merged.cacheReadTokens ?? 0) - (existing.cacheReadTokens ?? 0),
-        cacheCreateTokens: (merged.cacheCreateTokens ?? 0) - (existing.cacheCreateTokens ?? 0),
-      },
-      false,
-    );
-    if (
-      updateContext && (
-        merged.inputTokens > 0 ||
-        (merged.cacheReadTokens ?? 0) > 0 ||
-        (merged.cacheCreateTokens ?? 0) > 0
-      )
-    ) {
-      this.lastApi = {
-        input: merged.inputTokens,
-        cacheRead: merged.cacheReadTokens ?? 0,
-        cacheCreate: merged.cacheCreateTokens ?? 0,
-      };
-    }
+    this.applyUsageDelta(delta, false);
+    if (updateContext) this.updateSegmentContext(existingIndex, merged, confirmed);
   }
 
-  private appendUsageSegment(usage: UsageSegment, updateContext = true): void {
+  private updateSegmentContext(index: number, usage: UsageSegment, confirmed?: ConfirmedPrompt): void {
+    if (index < this.lastContextSegmentIndex) return;
+    const { inputTokens: input, cacheReadTokens: cacheRead = 0, cacheCreateTokens: cacheCreate = 0 } = usage;
+    if (input + cacheRead + cacheCreate === 0 && confirmed?.inputTokens === undefined) return;
+    this.lastContextSegmentIndex = index;
+    this.lastApi = { input, cacheRead, cacheCreate };
+  }
+
+  private appendUsageSegment(usage: UsageSegment, updateContext = true, confirmed?: ConfirmedPrompt): void {
     const normalized: UsageSegment = {
       ...usage,
       inputTokens: Math.max(0, usage.inputTokens),
@@ -221,11 +253,13 @@ export class UsageTracker {
         : {}),
       ...(usage.costUsd !== undefined ? { costUsd: Math.max(0, usage.costUsd) } : {}),
     };
+    if (confirmed) boundCacheWriteSplit(normalized);
     if (normalized.id)
       this.currentTurnSegmentIndex.set(normalized.id, this.currentTurnSegments.length);
+    if (updateContext) this.updateSegmentContext(this.currentTurnSegments.length, normalized, confirmed);
     this.currentTurnSegments.push(normalized);
-    this.applyUsageDelta(normalized, true, updateContext);
-    this.requestMeter.ingest(normalized);
+    this.applyUsageDelta(normalized, true);
+    this.requestMeter.ingest({ ...normalized, ...(confirmed && promptDifference(confirmed, {})) });
   }
 
   private applyUsageDelta(
@@ -234,17 +268,9 @@ export class UsageTracker {
       'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreateTokens'
     >,
     isNewApiCall: boolean,
-    updateContext = true,
   ): void {
     const cr = usage.cacheReadTokens ?? 0;
     const cc = usage.cacheCreateTokens ?? 0;
-
-    // lastApi: 覆盖, 反映"最后一次 API call" (如果入参全 0 则不覆盖，防止被没有 input_tokens 的 delta 冲掉)
-    if (updateContext && isNewApiCall && (usage.inputTokens > 0 || cr > 0 || cc > 0)) {
-      this.lastApi.input = usage.inputTokens;
-      this.lastApi.cacheRead = cr;
-      this.lastApi.cacheCreate = cc;
-    }
 
     // currentTurn: 累加, 反映"本 turn 已消耗"
     this.currentTurn.input += usage.inputTokens;
@@ -302,6 +328,7 @@ export class UsageTracker {
    */
   setContextTokensAfterCompact(postTokens: number): void {
     if (postTokens > 0) {
+      this.lastContextSegmentIndex = this.currentTurnSegments.length;
       this.lastApi = { input: postTokens, cacheRead: 0, cacheCreate: 0 };
     }
   }
@@ -375,7 +402,9 @@ export class UsageTracker {
     cacheReadTokens?: number;
     cacheCreateTokens?: number;
     costUsd?: number;
+    /** true replaces the prompt, false preserves it, omitted seeds an unknown prompt. */
     replaceLastApi?: boolean;
+    lastApiCacheCompletion?: { inputTokens: number; cacheReadTokens: number; cacheCreateTokens: number };
   }): UsageSnapshot {
     if (turnUsage) {
       this.currentTurn.input = turnUsage.inputTokens;
@@ -392,21 +421,24 @@ export class UsageTracker {
       // 单 API turn 时调用方可显式要求用 result aggregate 覆盖 lastApi，修正
       // message_start 只有 input_tokens、result 才有 cache tokens 的低估。
       if (
-        turnUsage.replaceLastApi ||
+        turnUsage.replaceLastApi ??
         (this.lastApi.input === 0 && this.lastApi.cacheRead === 0 && this.lastApi.cacheCreate === 0)
       ) {
         this.lastApi.input = turnUsage.inputTokens;
         this.lastApi.cacheRead = cacheRead;
         this.lastApi.cacheCreate = cacheCreate;
       }
+      const completion = turnUsage.lastApiCacheCompletion;
+      if (completion) {
+        this.lastApi = {
+          input: completion.inputTokens,
+          cacheRead: completion.cacheReadTokens,
+          cacheCreate: completion.cacheCreateTokens,
+        };
+      }
     }
     const snap = this.snapshot();
-    // reset currentTurn for next turn (lastApi / contextWindow / cost 跨 turn 保留)
-    this.currentTurn = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0 };
-    this.currentTurnSegments = [];
-    this.currentTurnSegmentIndex.clear();
-    // turnCache 同步清零, sessionCache 跨 turn 累计保留
-    this.turnCache = { read: 0, create: 0, uncachedInput: 0, apiCalls: 0 };
+    this.beginTurn();
     return snap;
   }
 
@@ -416,6 +448,13 @@ export class UsageTracker {
    * 通常 endTurn 已经清过, 这里是兜底; 重复清零无害。
    */
   beginTurn(): void {
+    // Settle any fields that never got a final value, including abnormal turns.
+    for (const [id, confirmed] of this.confirmedStreamPrompts) {
+      const segment = this.currentTurnSegments[this.currentTurnSegmentIndex.get(id)!]!;
+      this.requestMeter.ingest({ model: segment.model, outputTokens: 0, ...promptDifference(segment, confirmed) });
+    }
+    this.confirmedStreamPrompts.clear();
+    this.lastContextSegmentIndex = -1;
     this.currentTurn = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0 };
     this.currentTurnSegments = [];
     this.currentTurnSegmentIndex.clear();

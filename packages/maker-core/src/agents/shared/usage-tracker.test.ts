@@ -8,6 +8,22 @@ import { UsageTracker } from './usage-tracker';
  * tokenUsage/updated 逐次 ingest 的累加值。
  */
 describe('UsageTracker.getTurnUsage', () => {
+  it('settles an interrupted prompt once and prevents an older or child request from replacing context', () => {
+    const tracker = new UsageTracker();
+    const estimate = { model: 'model', inputTokens: 500, outputTokens: 0 };
+    const final = { model: 'model', inputTokens: 5, cacheReadTokens: 30, outputTokens: 10 };
+    tracker.upsertApiCallUsage('older', estimate, { streamPrompt: 'provisional' });
+    tracker.upsertApiCallUsage('current', { ...estimate, inputTokens: 80 }, { streamPrompt: 'provisional' });
+    tracker.upsertApiCallUsage('older', final, { streamPrompt: 'final' });
+    tracker.upsertApiCallUsage('child', estimate, { updateContext: false, streamPrompt: 'provisional' });
+    tracker.upsertApiCallUsage('child', final, { updateContext: false, streamPrompt: 'final' });
+    expect(tracker.snapshot().contextTokens).toBe(80);
+    expect(tracker.getRequestMetering().models[0]).toMatchObject({ inputTokens: 10, cacheReadTokens: 60, outputTokens: 20 });
+    tracker.beginTurn();
+    tracker.endTurn();
+    expect(tracker.getRequestMetering().models[0]).toMatchObject({ inputTokens: 90, cacheReadTokens: 60, outputTokens: 20 });
+  });
+
   it('accumulates across multiple API calls within a turn', () => {
     const tracker = new UsageTracker();
     tracker.ingestApiCallUsage({ inputTokens: 100, outputTokens: 50, cacheReadTokens: 1000, cacheCreateTokens: 0 });

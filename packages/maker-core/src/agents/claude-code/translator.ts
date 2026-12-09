@@ -59,6 +59,8 @@ import {
 //  - thinkingBuf: thinking_delta 跨多个 stream_event 累积; assistant.thinking final 时关闭
 
 export interface TurnState {
+  streamedMainOutput?: Map<string, number>;
+  mainAssistantCachePresence?: { segmentId: string; read: boolean; create: boolean };
   text: string;
   toolUses: number;
   /** 本 turn 内真实 Claude API call 次数；message_start 触发时递增。 */
@@ -197,8 +199,8 @@ export interface RuntimeState {
   streamRequestIdByParent: Map<string, string>;
   /** Per-parent active provider request used to merge message_start + message_delta usage. */
   activeUsageSegmentByParent: Map<string, string>;
-  /** Per-turn child request identity, shared by stream events and complete assistant envelopes. */
-  childUsageSegmentByRequest: Map<string, string>;
+  /** Per-turn request identity, shared by stream events and complete assistant envelopes. */
+  usageSegmentByRequest: Map<string, string>;
   /**
    * 主流当前 provider 请求：main message_start 打开；main message_stop、下一次
    * main message_start 或 result 收口。Claude Code 每个 content block 结束就先
@@ -240,7 +242,7 @@ export function newRuntimeState(): RuntimeState {
     streamStopTokenByKey: new Map(),
     streamRequestIdByParent: new Map(),
     activeUsageSegmentByParent: new Map(),
-    childUsageSegmentByRequest: new Map(),
+    usageSegmentByRequest: new Map(),
     mainOpenRequest: null,
     activeUsagePriceVariantByParent: new Map(),
     pendingUsagePriceVariantByParent: new Map(),
@@ -251,12 +253,12 @@ export function newRuntimeState(): RuntimeState {
   };
 }
 
-function childUsageSegment(rt: RuntimeState, parent: string, requestId: string): string {
+function usageSegmentForRequest(rt: RuntimeState, parent: string, requestId: string, fallback?: string): string {
   const key = `${parent}:${requestId}`;
-  let segment = rt.childUsageSegmentByRequest.get(key);
+  let segment = rt.usageSegmentByRequest.get(key);
   if (!segment) {
-    segment = `claude:${++rt.usageSegmentSeq}:${parent}`;
-    rt.childUsageSegmentByRequest.set(key, segment);
+    segment = fallback ?? `claude:${++rt.usageSegmentSeq}:${parent}`;
+    rt.usageSegmentByRequest.set(key, segment);
   }
   return segment;
 }
@@ -268,21 +270,15 @@ function isMainUsageSegmentId(segmentId: string | undefined): boolean {
 }
 
 /** Parent-agent streamed output only. Subagent segments stay in cumulative usage. */
-function mainTurnOutputTokens(tracker: UsageTracker): number {
+function mainTurnOutputTokens(turn: TurnState): number {
   let output = 0;
-  for (const segment of tracker.getTurnUsageSegments()) {
-    if (isMainUsageSegmentId(segment.id)) output += segment.outputTokens;
-  }
+  for (const tokens of turn.streamedMainOutput?.values() ?? []) output += tokens;
   return output;
 }
 
 function mainActiveSegmentHasOutput(ctx: TranslateContext): boolean {
   const segmentId = ctx.rt.activeUsageSegmentByParent.get(CLAUDE_MAIN_USAGE_PARENT);
-  if (!segmentId) return false;
-  for (const segment of ctx.tracker.getTurnUsageSegments()) {
-    if (segment.id === segmentId) return segment.outputTokens > 0;
-  }
-  return false;
+  return segmentId !== undefined && (ctx.turn.streamedMainOutput?.get(segmentId) ?? 0) > 0;
 }
 
 /**
@@ -328,7 +324,7 @@ function liveParentOutputTokens(
   resultOutput?: number,
   streamedOutputMatchesResult = false,
 ): number {
-  const mainOutput = mainTurnOutputTokens(ctx.tracker);
+  const mainOutput = mainTurnOutputTokens(ctx.turn);
   if (ctx.rt.generation.sawSubagent) {
     // result.usage includes subagent output. Parent live tok/s is only
     // commensurate with the parent generation denominator when streamed
@@ -357,7 +353,7 @@ function ccLiveStatus(
     status,
     ...attachLiveGeneration(ctx.tracker.snapshot(), {
       tokenSpeed: ctx.rt.generation.tokenSpeed.snapshot(),
-      outputTokens: mainTurnOutputTokens(ctx.tracker),
+      outputTokens: mainTurnOutputTokens(ctx.turn),
       durationMs: ctx.rt.generation.outputDurationMs,
       openStartedAt: ctx.rt.generation.startedAt,
       reliable: ctx.rt.generation.reliable,
@@ -372,6 +368,8 @@ function ccLiveStatus(
  * turn 收尾共用:正常 Done/done 路径与 empty-response 终态 error 提前 return 路径。
  */
 function resetTurnState(turn: TurnState): void {
+  turn.streamedMainOutput?.clear();
+  turn.mainAssistantCachePresence = undefined;
   turn.text = '';
   turn.toolUses = 0;
   turn.apiCalls = 0;
@@ -391,6 +389,16 @@ type ResultUsageAggregate = {
   cacheReadTokens?: number;
   cacheCreateTokens?: number;
 };
+
+function isUsageCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function cacheCreate1hTokensFromUsage(usage: unknown): number | undefined {
+  const split = (usage as { cache_creation?: { ephemeral_1h_input_tokens?: unknown } })?.cache_creation;
+  const tokens = split?.ephemeral_1h_input_tokens;
+  return isUsageCount(tokens) ? tokens : undefined;
+}
 
 function resultUsageToTurnDelta(
   previous: ResultUsageAggregate | null,
@@ -1507,6 +1515,11 @@ function handleAssistant(
   // 子代理完整 assistant 没有 message_delta 时，result.usage 仍含其子输出，
   // 而父级 Agent 工具区间已从分母排除。记 sawSubagent，live tok/s 只用父级
   // streamed output，不再把整轮计时打成不可靠。
+  const mainOpen = ctx.rt.mainOpenRequest;
+  const matchingMainStream = !parentToolUseId && mainOpen &&
+    (!assistantRequestId || !mainOpen.requestId || assistantRequestId === mainOpen.requestId)
+    ? ctx.rt.activeUsageSegmentByParent.get(parentStreamKey)
+    : undefined;
   if (parentToolUseId) observeClaudeSubagentStream(ctx, parentToolUseId);
   else observeMainAssistant(ctx, assistantRequestId);
   // 完整 child assistant 是实际执行模型的正式观测来源。SDK 不保证 child 的
@@ -1517,17 +1530,27 @@ function handleAssistant(
   const assistantModel = typeof assistantMeta.model === 'string' && assistantMeta.model
     ? assistantMeta.model
     : undefined;
-  // Native child replies can arrive without the corresponding stream events.
+  // Full replies can arrive without the corresponding stream events.
   // An identified request shares its segment with any partial usage already received.
   const usage = msg.message?.usage;
-  if (parentToolUseId && assistantRequestId && usage) {
-    const inputTokens = usage.input_tokens ?? 0;
-    const outputTokens = usage.output_tokens ?? 0;
-    const cacheReadTokens = usage.cache_read_input_tokens ?? 0;
-    const cacheCreateTokens = usage.cache_creation_input_tokens ?? 0;
+  if (usage && (!parentToolUseId || assistantRequestId)) {
+    const inputTokens = isUsageCount(usage.input_tokens) ? usage.input_tokens : 0;
+    const outputTokens = isUsageCount(usage.output_tokens) ? usage.output_tokens : 0;
+    const cacheReadTokens = isUsageCount(usage.cache_read_input_tokens) ? usage.cache_read_input_tokens : 0;
+    const cacheCreateTokens = isUsageCount(usage.cache_creation_input_tokens) ? usage.cache_creation_input_tokens : 0;
     if (inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0) {
       const activeSegment = ctx.rt.activeUsageSegmentByParent.get(parentStreamKey);
-      const segment = childUsageSegment(ctx.rt, parentToolUseId, assistantRequestId);
+      const segment = assistantRequestId
+        ? usageSegmentForRequest(ctx.rt, parentStreamKey, assistantRequestId, matchingMainStream)
+        : matchingMainStream ?? `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`;
+      if (!parentToolUseId && assistantRequestId) {
+        const previous = ctx.turn.mainAssistantCachePresence;
+        ctx.turn.mainAssistantCachePresence = {
+          segmentId: segment,
+          read: (previous?.segmentId === segment && previous.read) || isUsageCount(usage.cache_read_input_tokens),
+          create: (previous?.segmentId === segment && previous.create) || isUsageCount(usage.cache_creation_input_tokens),
+        };
+      }
       ctx.tracker.upsertApiCallUsage(segment, {
         model: assistantModel ?? ctx.rt.streamModelByParentToolUseId.get(parentStreamKey) ?? ctx.getModel(),
         priceVariant: (activeSegment === segment ? ctx.rt.activeUsagePriceVariantByParent.get(parentStreamKey) : undefined) ??
@@ -1537,9 +1560,10 @@ function handleAssistant(
         outputTokens,
         cacheReadTokens,
         cacheCreateTokens,
+        cacheCreate1hTokens: cacheCreate1hTokensFromUsage(usage),
         complete: [usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens, usage.cache_creation_input_tokens]
-          .every(value => typeof value === 'number'),
-      }, { updateContext: false });
+          .every(isUsageCount),
+      }, { updateContext: !parentToolUseId, streamPrompt: 'provisional' });
     }
   }
   if (parentToolUseId && assistantModel) {
@@ -1885,16 +1909,16 @@ function handleStreamEvent(
     if (!parentToolUseId) pauseClaudeGenerationForCurrentRequestTools(ctx);
     const usage = event.usage;
     if (usage) {
-      const dIn = usage.input_tokens ?? 0;
-      const dOut = usage.output_tokens ?? 0;
-      const dCacheRead = usage.cache_read_input_tokens ?? 0;
-      const dCacheCreate = usage.cache_creation_input_tokens ?? 0;
+      const dIn = isUsageCount(usage.input_tokens) ? usage.input_tokens : 0;
+      const dOut = isUsageCount(usage.output_tokens) ? usage.output_tokens : 0;
+      const dCacheRead = isUsageCount(usage.cache_read_input_tokens) ? usage.cache_read_input_tokens : 0;
+      const dCacheCreate = isUsageCount(usage.cache_creation_input_tokens) ? usage.cache_creation_input_tokens : undefined;
       // 累加进 tracker (跨多个 message_delta 会一直涨 —— 对标老 agentManager.ts:2362-2365
       // 的 session.currentTurn{Input,Output,CacheRead,CacheCreate}Tokens += dX)
       const segmentId =
         ctx.rt.activeUsageSegmentByParent.get(parentStreamKey) ??
-        (parentToolUseId && streamRequestId
-          ? childUsageSegment(ctx.rt, parentToolUseId, streamRequestId)
+        (streamRequestId
+          ? usageSegmentForRequest(ctx.rt, parentStreamKey, streamRequestId)
           : `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`);
       ctx.rt.activeUsageSegmentByParent.set(parentStreamKey, segmentId);
       const priceVariant =
@@ -1902,13 +1926,7 @@ function handleStreamEvent(
         ctx.rt.pendingUsagePriceVariantByParent.get(parentStreamKey) ??
         ctx.turn.nextRequestPriceVariant ??
         (ctx.getFastMode?.() ? 'priority' : 'standard');
-      const hasCompleteUsageSnapshot = [
-        'input_tokens',
-        'output_tokens',
-        'cache_read_input_tokens',
-        'cache_creation_input_tokens',
-      ].every((field) => Object.prototype.hasOwnProperty.call(usage, field));
-      const previousOutput = ctx.tracker.getTurnUsage().output;
+      const hasFinalPrompt = [usage.input_tokens, usage.output_tokens, usage.cache_read_input_tokens].every(isUsageCount);
       ctx.tracker.upsertApiCallUsage(segmentId, {
         id: segmentId,
         model: streamModel ?? ctx.getModel(),
@@ -1917,10 +1935,12 @@ function handleStreamEvent(
         outputTokens: dOut,
         cacheReadTokens: dCacheRead,
         cacheCreateTokens: dCacheCreate,
-        complete: hasCompleteUsageSnapshot,
-      }, { updateContext: !parentToolUseId });
+        cacheCreate1hTokens: cacheCreate1hTokensFromUsage(usage),
+        complete: hasFinalPrompt && dCacheCreate !== undefined,
+      }, { updateContext: !parentToolUseId, streamPrompt: hasFinalPrompt ? 'final' : 'provisional' });
       if (parentToolUseId) noteClaudeSubagent(ctx.rt.generation);
-      else if (ctx.tracker.getTurnUsage().output > previousOutput) {
+      else if (dOut > (ctx.turn.streamedMainOutput?.get(segmentId) ?? 0)) {
+        (ctx.turn.streamedMainOutput ??= new Map()).set(segmentId, dOut);
         // Upserts retain the largest output count. Input-only, duplicate, and
         // older usage must not advance the paired denominator on their own.
         ctx.rt.generation.outputDurationMs = sampleGenerationDuration(
@@ -1965,8 +1985,8 @@ function handleStreamEvent(
     ctx.turn.apiCalls += 1;
     // 上一请求缺 message_stop(中断、重试)时，在新请求开段前补收口。
     if (!parentToolUseId) settleMainRequest(ctx);
-    const segmentId = parentToolUseId && typeof eventRequestId === 'string' && eventRequestId
-      ? childUsageSegment(ctx.rt, parentToolUseId, eventRequestId)
+    const segmentId = typeof eventRequestId === 'string' && eventRequestId
+      ? usageSegmentForRequest(ctx.rt, parentStreamKey, eventRequestId)
       : `claude:${++ctx.rt.usageSegmentSeq}:${parentStreamKey}`;
     ctx.rt.activeUsageSegmentByParent.set(parentStreamKey, segmentId);
     if (!parentToolUseId) {
@@ -1983,11 +2003,11 @@ function handleStreamEvent(
     ctx.rt.activeUsagePriceVariantByParent.set(parentStreamKey, priceVariant);
 
     // 第三方 proxy(如 litellm)或官方端点通常在 message_start 给出 input_tokens
-    const usage = event.message?.usage as Record<string, number> | undefined;
+    const usage = event.message?.usage;
     if (usage) {
-      const dIn = usage.input_tokens ?? 0;
-      const dCacheRead = usage.cache_read_input_tokens ?? 0;
-      const dCacheCreate = usage.cache_creation_input_tokens ?? 0;
+      const dIn = isUsageCount(usage.input_tokens) ? usage.input_tokens : 0;
+      const dCacheRead = isUsageCount(usage.cache_read_input_tokens) ? usage.cache_read_input_tokens : 0;
+      const dCacheCreate = isUsageCount(usage.cache_creation_input_tokens) ? usage.cache_creation_input_tokens : 0;
       if (dIn > 0 || dCacheRead > 0 || dCacheCreate > 0) {
         ctx.tracker.upsertApiCallUsage(segmentId, {
           id: segmentId,
@@ -1997,8 +2017,9 @@ function handleStreamEvent(
           outputTokens: 0,
           cacheReadTokens: dCacheRead,
           cacheCreateTokens: dCacheCreate,
+          cacheCreate1hTokens: cacheCreate1hTokensFromUsage(usage),
           complete: false,
-        }, { updateContext: !parentToolUseId });
+        }, { updateContext: !parentToolUseId, streamPrompt: 'provisional' });
       }
     }
 
@@ -2280,15 +2301,41 @@ function handleResult(
   // 这里先转成 turn delta; tracker.endTurn 内部覆盖 currentTurn 然后返回 snapshot 再 reset。
   settleMainRequest(ctx);
   finalizeClaudeGeneration(ctx.rt.generation);
+  const liveGeneration = ctx.rt.generation;
+  const streamedMainOutput = mainTurnOutputTokens(ctx.turn);
   const liveTurnOutput = liveParentOutputTokens(
     ctx,
     resultUsage?.outputTokens,
-    resultUsage != null && segmentTotals.outputTokens === resultUsage.outputTokens,
+    resultUsage != null &&
+      (liveGeneration.sawSubagent ? segmentTotals.outputTokens : streamedMainOutput) === resultUsage.outputTokens,
   );
-  const liveGeneration = ctx.rt.generation;
   // Snap to this turn's streamed main-thread usage: the result aggregate can be
   // a session total turned into a wrong delta, and a bad snap is worse than the estimate.
-  liveGeneration.tokenSpeed.stop(mainTurnOutputTokens(ctx.tracker));
+  liveGeneration.tokenSpeed.stop(streamedMainOutput);
+  // Only a single main request can use the turn aggregate as its prompt.
+  const resultCanDescribeParentPrompt =
+    ctx.turn.apiCalls <= 1 && (msg.num_turns ?? 1) <= 1 &&
+    turnUsageSegments.length <= 1 && !liveGeneration.sawSubagent &&
+    !ctx.turn.sawCompactBoundary && !isEmptyResponseTurn && !isContextOverflowTurn;
+  const [mainSegment] = turnUsageSegments;
+  const cachePresence = ctx.turn.mainAssistantCachePresence;
+  let lastApiCacheCompletion;
+  if (resultCanDescribeParentPrompt && ctx.turn.apiCalls === 0 && msg.num_turns === 1 &&
+    mainSegment && isMainUsageSegmentId(mainSegment.id) && cachePresence && cachePresence.segmentId === mainSegment.id &&
+    msg.usage && msg.usage.input_tokens === mainSegment.inputTokens &&
+    msg.usage.output_tokens === mainSegment.outputTokens) {
+    const read = msg.usage.cache_read_input_tokens;
+    const create = msg.usage.cache_creation_input_tokens;
+    const lateRead = !cachePresence.read && isUsageCount(read) ? read : undefined;
+    const lateCreate = !cachePresence.create && isUsageCount(create) ? create : undefined;
+    if (lateRead !== undefined || lateCreate !== undefined) {
+      lastApiCacheCompletion = {
+        inputTokens: mainSegment.inputTokens,
+        cacheReadTokens: lateRead ?? mainSegment.cacheReadTokens ?? 0,
+        cacheCreateTokens: lateCreate ?? mainSegment.cacheCreateTokens ?? 0,
+      };
+    }
+  }
   const endSnapshot = ctx.tracker.endTurn(
     resultUsage
       ? {
@@ -2297,13 +2344,10 @@ function handleResult(
           cacheReadTokens: resultUsage.cacheReadTokens,
           cacheCreateTokens: resultUsage.cacheCreateTokens,
           costUsd: msg.total_cost_usd,
-          // 空响应轮不 replaceLastApi: 否则用本轮 0 增量覆盖 lastApi, 丢掉上一轮真实 context。
-          // 超限轮同理: markContextOverflow 刚锁上的满载值不能被失败轮的 0 增量冲掉。
-          replaceLastApi:
-            ctx.turn.apiCalls === 1 &&
-            !ctx.turn.sawCompactBoundary &&
-            !isEmptyResponseTurn &&
-            !isContextOverflowTurn,
+          lastApiCacheCompletion,
+          replaceLastApi: resultCanDescribeParentPrompt
+            ? (ctx.turn.apiCalls === 1 || undefined)
+            : false,
         }
       : undefined,
   );
@@ -2458,6 +2502,8 @@ function handleResult(
     // 否则下一真实 turn 会从 0 起算、把整段历史 token 全算到那一轮(Codex P2)。
     ctx.rt.lastResultUsageAggregate = aggregateBeforeThisResult;
     resetTurnState(ctx.turn);
+    ctx.rt.activeUsageSegmentByParent.clear();
+    ctx.rt.usageSegmentByRequest.clear();
     ctx.rt.mainRequestToolUseIds.clear();
     resetClaudeGenerationTiming(ctx.rt.generation);
     ctx.onTurnEnd?.();
@@ -2613,7 +2659,7 @@ function handleResult(
   // reset turn 累积 (tracker 内部已经在 endTurn 里 reset 了 currentTurn,这里只清非 usage 状态)
   resetTurnState(ctx.turn);
   ctx.rt.activeUsageSegmentByParent.clear();
-  ctx.rt.childUsageSegmentByRequest.clear();
+  ctx.rt.usageSegmentByRequest.clear();
   ctx.rt.mainRequestToolUseIds.clear();
   resetClaudeGenerationTiming(ctx.rt.generation);
   // turn 结束钩子 — agent 用来清 turnInFlight 标记 (rewind preview/commit 前置守卫读它)
