@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Build, publish and roll out the cindy-host image through a private GHCR repository.
 #
-#   release.sh build  [--ref REF] [--arch amd64|arm64|all] [--arm-host SSH_HOST]
+#   release.sh build  [--ref REF] [--arch amd64|arm64|all] [--amd64-host SSH_HOST] [--arm-host SSH_HOST]
 #   release.sh deploy TAG SSH_HOST...
 #   release.sh rollback SSH_HOST...
 #
-# build   Packs REF (default HEAD) with `git archive`, so uncommitted edits never ship and every
-#         builder sees identical sources. amd64 builds on this machine, arm64 on --arm-host (native,
-#         no emulation). Each arch is pushed as TAG-<arch>, then merged into one multi-arch TAG.
+# build   Each builder fetches commit REF (default HEAD) straight from GitHub, so this machine uploads
+#         no sources, uncommitted edits never ship and every builder sees identical sources. The commit
+#         must already be pushed to origin. amd64 builds on --amd64-host (this machine when omitted),
+#         arm64 on --arm-host (native, no emulation); both run in parallel. Each arch is pushed as
+#         TAG-<arch>, then merged into one multi-arch TAG.
 #         Layer timestamps are normalized (SOURCE_DATE_EPOCH=0 + rewrite-timestamp) so an unchanged
 #         layer keeps its digest even after a cache loss; a normal code change ships only the ~7 MB
 #         bundle layer.
@@ -20,7 +22,10 @@
 # Configuration (environment):
 #   CINDY_HOST_IMAGE_REPO     image repository; default ghcr.io/<owner of the origin remote>/cindy-host.
 #                             Keep it private: the image bundles the Claude Code binary.
+#   CINDY_HOST_AMD64_BUILDER  SSH host for amd64 builds when --amd64-host is omitted.
 #   CINDY_HOST_ARM_BUILDER    SSH host for arm64 builds when --arm-host is omitted.
+#   CINDY_HOST_SOURCE_URL     git URL the builders fetch; default https://github.com/<origin owner>/<repo>.git.
+#                             Builders fetch anonymously, so the repository must be readable without a token.
 # Credentials: run `docker login ghcr.io` yourself on each machine beforehand (write token on the
 # builders, read-only token on servers). This script never reads, passes or stores a token.
 set -euo pipefail
@@ -40,19 +45,39 @@ default_repo() {
 }
 REPO="${CINDY_HOST_IMAGE_REPO:-$(default_repo)}"
 
-build_args() { # $1 short revision, $2 platform, $3 image name
+default_source_url() {
+  local url path
+  url="$(git remote get-url origin 2>/dev/null)" || die "set CINDY_HOST_SOURCE_URL (no origin remote)"
+  path="$(printf '%s' "$url" | sed -nE 's#^(git@github\.com:|https://github\.com/)([^/]+/[^/]+)$#\2#p')"
+  [ -n "$path" ] || die "set CINDY_HOST_SOURCE_URL (origin is not a GitHub remote)"
+  printf 'https://github.com/%s.git' "${path%.git}"
+}
+
+build_args() { # $1 short revision, $2 platform, $3 image name, $4 build context
   # unpack=false: builders only push; unpacking into the local store conflicts with rewrite-timestamp.
   printf '%s\n' buildx build --progress=plain -f "$DOCKERFILE" --platform "$2" --provenance=false \
     --build-arg "CINDY_HOST_BUILD_REVISION=$1" --build-arg SOURCE_DATE_EPOCH=0 \
-    --output "type=image,name=$3,push=true,rewrite-timestamp=true,unpack=false" -
+    --output "type=image,name=$3,push=true,rewrite-timestamp=true,unpack=false" "$4"
+}
+
+build_on() { # $1 arch, $2 SSH host (empty = this machine), $3 short revision, $4 build context
+  local args
+  mapfile -t args < <(build_args "$3" "linux/$1" "$REPO:$3-$1" "$4")
+  if [ -n "$2" ]; then
+    ssh "$2" "$(printf '%q ' docker "${args[@]}")"
+  else
+    docker "${args[@]}"
+  fi 2>&1 | sed -u "s/^/[$1] /"
+  return "${PIPESTATUS[0]}"
 }
 
 cmd_build() {
-  local ref=HEAD arch=all arm_host="${CINDY_HOST_ARM_BUILDER:-}"
+  local ref=HEAD arch=all amd64_host="${CINDY_HOST_AMD64_BUILDER:-}" arm_host="${CINDY_HOST_ARM_BUILDER:-}"
   while [ $# -gt 0 ]; do
     case "$1" in
       --ref) ref="${2:?}"; shift 2 ;;
       --arch) arch="${2:?}"; shift 2 ;;
+      --amd64-host) amd64_host="${2:?}"; shift 2 ;;
       --arm-host) arm_host="${2:?}"; shift 2 ;;
       *) die "unknown build option: $1" ;;
     esac
@@ -60,24 +85,31 @@ cmd_build() {
   case "$arch" in amd64|arm64|all) ;; *) die "--arch must be amd64, arm64 or all" ;; esac
   [ "$arch" = amd64 ] || [ -n "$arm_host" ] || die "arm64 needs --arm-host SSH_HOST (or CINDY_HOST_ARM_BUILDER)"
   cd "$(git rev-parse --show-toplevel)"
-  local sha short
+  local sha short source
   sha="$(git rev-parse --verify "$ref^{commit}")" || die "unknown ref: $ref"
   short="$(git rev-parse --short=12 "$sha")"
   if [ "$ref" = HEAD ] && [ -n "$(git status --porcelain -- packages apps/cindy-host scripts tools config dependency-patches package.json pnpm-lock.yaml pnpm-workspace.yaml)" ]; then
     printf 'note: uncommitted changes exist; building committed %s only.\n' "$short" >&2
   fi
+  # Builders can only fetch what GitHub has; fail here instead of in the middle of a remote build.
+  git fetch --quiet origin || die "git fetch origin failed"
+  [ -n "$(git branch -r --contains "$sha" 2>/dev/null | grep -E '^ *origin/')" ] \
+    || die "$short is not on origin yet; push it first (builders fetch from GitHub)"
+  source="${CINDY_HOST_SOURCE_URL:-$(default_source_url)}#$sha"
 
-  local args
+  local pids=() arches=() i failed=0
   if [ "$arch" != arm64 ]; then
-    log "amd64: building $REPO:$short-amd64 on this machine"
-    mapfile -t args < <(build_args "$short" linux/amd64 "$REPO:$short-amd64")
-    git archive --format=tar "$sha" | docker "${args[@]}"
+    log "amd64: building $REPO:$short-amd64 on ${amd64_host:-this machine} from $source"
+    build_on amd64 "$amd64_host" "$short" "$source" & pids+=($!); arches+=(amd64)
   fi
   if [ "$arch" != amd64 ]; then
-    log "arm64: building $REPO:$short-arm64 on $arm_host"
-    mapfile -t args < <(build_args "$short" linux/arm64 "$REPO:$short-arm64")
-    git archive --format=tar "$sha" | ssh "$arm_host" "$(printf '%q ' docker "${args[@]}")"
+    log "arm64: building $REPO:$short-arm64 on $arm_host from $source"
+    build_on arm64 "$arm_host" "$short" "$source" & pids+=($!); arches+=(arm64)
   fi
+  for i in "${!pids[@]}"; do
+    wait "${pids[$i]}" || { printf 'error: %s build failed\n' "${arches[$i]}" >&2; failed=1; }
+  done
+  [ "$failed" = 0 ] || exit 1
   if [ "$arch" = all ]; then
     log "merging $REPO:$short"
     docker buildx imagetools create -t "$REPO:$short" "$REPO:$short-amd64" "$REPO:$short-arm64"

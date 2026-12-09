@@ -149,12 +149,19 @@ Device Link 继续使用既有网络路径；这不是强制出口隔离。代�
 多台服务器（含 x64 与 ARM64）时，不在每台服务器上各自构建，改为构建一次、经私有镜像
 仓库分发：`apps/cindy-host/scripts/release.sh`。
 
-- **构建**：`release.sh build --arm-host <ARM 构建机>`。用 `git archive` 打包已提交的
-  版本（未提交改动不会进镜像），amd64 在本机构建、arm64 在 ARM 构建机上原生构建，分别推送
-  `<commit>-amd64` / `<commit>-arm64`，再合并为同一个多架构标签 `<commit>`。
+- **构建**：`release.sh build --amd64-host <x64 构建机> --arm-host <ARM 构建机>`。两台构建机
+  各自直接从 GitHub 拉取该 commit 并行构建（arm64 原生构建，不用模拟），本机不上传源码；
+  只构建已提交且**已推送到 origin** 的版本，未推送时脚本直接报错，未提交改动不会进镜像。
+  省略 `--amd64-host` 时 amd64 在本机构建（同样从 GitHub 拉取）。构建机匿名拉取，仓库须无需
+  token 即可读取；其它来源用 `CINDY_HOST_SOURCE_URL` 指定。分别推送 `<commit>-amd64` /
+  `<commit>-arm64`，再合并为同一个多架构标签 `<commit>`。
 - **分层更新**：层按变化频率排列，基础镜像固定 digest，层内时间戳统一归零
   （`SOURCE_DATE_EPOCH=0` + `rewrite-timestamp`），即使构建缓存丢失，未变化的层摘要也不变。
   普通代码改动只产生约 7 MB 的 dist 层，服务器拉取时只下载缺少的层。
+- **依赖安装缓存**：Dockerfile 在 `pnpm install` 前只放 lockfile、各包 `package.json`、补丁与
+  根 postinstall 脚本，源码在安装之后复制，所以只改代码不会重装依赖；pnpm store 用构建机上
+  持久的 cache mount，lockfile 变化时也只下载变化的包。新增根 postinstall 依赖的脚本时，
+  需同步加入 Dockerfile 安装前的 COPY 列表。
 - **发布**：`release.sh deploy <commit> <ssh 主机>...`。在每台主机拉取镜像，把当前镜像另存为
   `<别名>-prev`，再把管理工具 `CINDY_MANAGER_IMAGE` 使用的别名（如 `cindy-host:local`）
   指向新镜像。管理工具会拒绝镜像名与配置不一致的容器，因此保持别名不变、不改配置。
@@ -170,7 +177,7 @@ Device Link 继续使用既有网络路径；这不是强制出口隔离。代�
   对话记录最近几分钟是否在写入），而不是看有没有会话开着。重启只换容器、数据卷保留，下一条消息
   到来时 Agent 以 `--resume` 恢复原会话；只有重启那一刻正在进行的一轮会被打断，需重新发送。
 - **清理**：删除旧镜像前先确认没有任何容器（含已停止的）在用；`<别名>-prev` 待新版本稳定后再删。
-  只拉取不构建的服务器可用 `docker builder prune -a` 清空构建缓存；ARM 构建机只清旧缓存
-  （`docker builder prune --filter until=24h`），保留最近一次构建供下次复用。
+  只拉取不构建的服务器可用 `docker builder prune -a` 清空构建缓存；构建机（x64 与 ARM）只清旧缓存
+  （`docker builder prune --filter until=24h`），保留最近一次构建与 pnpm store 供下次复用。
 - **Windows 构建机**：Docker Desktop 推送时偶发 `error getting credentials ... 0xc0000142`
   （凭据助手进程启动失败），已构建的层都有缓存，重跑 `build` 即可。

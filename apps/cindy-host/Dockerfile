@@ -27,19 +27,34 @@ RUN node scripts/ensure-agent-binaries.mjs --kinds=codex \
     && cp apps/claude-code-bin/linux-$(node -p process.arch)/claude /agents/claude/claude \
     && printf 'ready\n' > /agents-ready
 
+# Workspace package manifests only. COPY caches by content, so a source edit under packages/ reruns this
+# cheap stage but yields identical files and keeps the install layer below cached.
+FROM toolchain AS manifests
+COPY packages ./packages
+RUN node -e 'const fs=require("node:fs"); for (const d of fs.readdirSync("packages")) { const f=`packages/${d}/package.json`; if (!fs.existsSync(f)) continue; fs.mkdirSync(`/manifests/packages/${d}`,{recursive:true}); fs.copyFileSync(f,`/manifests/${f}`); }'
+
 FROM toolchain AS build
 # BuildKit runs independent stages in parallel; the workspace install would then share the link with the
 # ~190 MB Codex download, which aborts below 200 KB/s. Wait for the agent stage (tiny marker, still cached).
 COPY --from=agents /agents-ready ./.agents-ready
+# The install sees only its real inputs: lockfile, manifests, patches and the root postinstall scripts
+# (with their imports). Sources are copied after it, so a code change no longer reinstalls every package.
 COPY package.json pnpm-lock.yaml pnpm-workspace.yaml ./
 COPY dependency-patches ./dependency-patches
+COPY --from=manifests /manifests/packages ./packages
+COPY apps/cindy-host/package.json ./apps/cindy-host/package.json
+COPY scripts/ensure-agent-binaries.mjs scripts/agent-binary-cdn-fallback.mjs scripts/fix-node-pty-perms.mjs scripts/ensure-deps.mjs ./scripts/
+COPY scripts/shared/client-endpoint-build-env.mjs scripts/shared/pnpm-invocation.mjs ./scripts/shared/
+COPY tools/shared ./tools/shared
+ENV XDT_SKIP_AGENT_BIN_INSTALL=1 ELECTRON_SKIP_BINARY_DOWNLOAD=1
+# The store persists on each builder, so a lockfile change downloads only the packages that changed.
+RUN --mount=type=cache,id=cindy-host-pnpm-store,target=/pnpm-store,sharing=locked \
+    pnpm install --filter @cindy/host... --frozen-lockfile --prod=false --store-dir /pnpm-store
 COPY packages ./packages
 COPY scripts ./scripts
 COPY tools ./tools
 COPY config/endpoint.global.json config/endpoint.json config/endpoint-manifest-mirrors.json ./config/
 COPY apps/cindy-host ./apps/cindy-host
-ENV XDT_SKIP_AGENT_BIN_INSTALL=1 ELECTRON_SKIP_BINARY_DOWNLOAD=1
-RUN pnpm install --filter @cindy/host... --frozen-lockfile --prod=false
 # The build context has no .git, so the release script passes the commit; unset keeps the "unknown" fallback.
 ARG CINDY_HOST_BUILD_REVISION
 RUN if [ -z "$CINDY_HOST_BUILD_REVISION" ]; then unset CINDY_HOST_BUILD_REVISION; fi \
