@@ -58,6 +58,7 @@ import {
   TurnPermissionPolicyUnsupportedError,
   type AgentSessionHandle,
   type AgentDeps,
+  type CodexCapacityRetry,
   type CodexExtraSpawnConfig,
   type StartSessionOptions,
   type OneShotOptions,
@@ -143,7 +144,7 @@ import { pickTurnStartStatus, type OneShotState } from '../shared/turn-start-phr
 import {
   OVERLOAD_RETRY_MAX_ATTEMPTS,
   overloadRetryDelayMs,
-  parseOverloadError,
+  UPSTREAM_OVERLOAD_REASON,
 } from '../shared/overload-error.js';
 import { isRemoteCompactEncryptedContentError } from '../shared/remote-compact-encrypted-error.js';
 import { listCodexModels } from './app-server/list-models.js';
@@ -201,6 +202,7 @@ import {
   isAuthRelatedErrorMessage,
   classifyCodexError,
   translateErrorNotification,
+  parseCodexOverloadError,
   translateItemNotification,
   beginCodexGenerationTurn,
   codexGenerationDurationMs,
@@ -1032,6 +1034,7 @@ const CODEX_UPSTREAM_IDLE_SUSPEND_GAP_MS = 30_000;
  * deadline，不会因为后续的 `2/5`、`3/5` 提示重新计时。
  */
 const CODEX_RECONNECT_STALL_TIMEOUT_MS = RETRY_ESCALATION_MAX_ELAPSED_MS;
+const CODEX_CAPACITY_STALL_TIMEOUT_MS = 30_000;
 
 /**
  * WebSocket 重试用尽后 Codex 改走 HTTPS 时推的 `warning`。之后要先上传完整历史才有事件,
@@ -8531,6 +8534,7 @@ assertRouteCurrent();
     let reconnectStallTimer: ReturnType<typeof setTimeout> | null = null;
     let reconnectStallTurnId: string | null = null;
     let reconnectStallTurnGeneration = 0;
+    let reconnectStallCapacityRetry: CodexCapacityRetry | undefined;
     // Keep the reconnect status visible and the provider turn busy until the
     // bounded interrupt handshake settles; otherwise the Desktop
     // auto-resume backoff can admit a new turn while the old server turn is
@@ -8575,6 +8579,7 @@ assertRouteCurrent();
       }
       reconnectStallTurnId = null;
       reconnectStallTurnGeneration = 0;
+      reconnectStallCapacityRetry = undefined;
       reconnectStallRemainingMs = 0;
       reconnectStallSliceStartedAt = 0;
     }
@@ -8778,7 +8783,11 @@ assertRouteCurrent();
         const stalledThreadId = threadId;
         const stalledTurnGeneration = reconnectStallTurnGeneration;
         const allowPendingTurnStart = !isTurnInFlight;
-        const stalledMessage =
+        const capacityRetry = reconnectStallCapacityRetry;
+        const timeoutMs = capacityRetry ? CODEX_CAPACITY_STALL_TIMEOUT_MS : CODEX_RECONNECT_STALL_TIMEOUT_MS;
+        const stalledMessage = capacityRetry
+          ? 'The selected model is still at capacity; the turn was interrupted automatically. You can send the next message to continue.'
+          :
           `The model connection has been retrying for ${Math.round(CODEX_RECONNECT_STALL_TIMEOUT_MS / 1000)}s ` +
           'without making progress; the turn was interrupted automatically. ' +
           'You can send the next message to continue.';
@@ -8790,7 +8799,8 @@ assertRouteCurrent();
           ) return;
           onUpstreamIdleTimeout({
             reason,
-            timeoutMs: CODEX_RECONNECT_STALL_TIMEOUT_MS,
+            timeoutMs,
+            capacityRetry,
             ignorePendingTools: true,
             allowPendingTurnStart,
             logLabel: 'codex reconnect watchdog tripped — interrupting stalled turn',
@@ -8798,12 +8808,12 @@ assertRouteCurrent();
           });
         };
         // History size does not establish why the connection stalled.
-        emitStalled('codex_reconnect_stalled', stalledMessage);
+        emitStalled(capacityRetry ? UPSTREAM_OVERLOAD_REASON : 'codex_reconnect_stalled', stalledMessage);
       }, slice);
       (reconnectStallTimer as unknown as { unref?: () => void }).unref?.();
     }
 
-    function armReconnectStall(turnId = currentTurnId): void {
+    function armReconnectStall(turnId = currentTurnId, capacityRetry?: CodexCapacityRetry): void {
       if (
         closed ||
         reconnectStallCleanupTurnId !== null ||
@@ -8812,16 +8822,27 @@ assertRouteCurrent();
         compactingTurnIds.has(turnId)
       ) return;
       // 同一 turn 的后续 `2/5`、`3/5` 只更新 UI，不重置整个重连序列的 deadline。
-      if (reconnectStallTimer || reconnectStallRemainingMs > 0) return;
+      const remainingMs = captureWatchdogRemainingMs(
+        reconnectStallTimer, reconnectStallRemainingMs, reconnectStallSliceStartedAt,
+      );
+      if (remainingMs !== null) {
+        if (!capacityRetry || reconnectStallTurnId !== turnId ||
+            reconnectStallTurnGeneration !== turnStartGeneration || reconnectStallCapacityRetry) return;
+        if (reconnectStallTimer) clearTimeout(reconnectStallTimer);
+      }
       reconnectStallTurnId = turnId;
       reconnectStallTurnGeneration = turnStartGeneration;
-      reconnectStallRemainingMs = CODEX_RECONNECT_STALL_TIMEOUT_MS;
+      reconnectStallCapacityRetry = capacityRetry;
+      reconnectStallRemainingMs = capacityRetry
+        ? Math.max(1, Math.min(remainingMs ?? CODEX_CAPACITY_STALL_TIMEOUT_MS, CODEX_CAPACITY_STALL_TIMEOUT_MS))
+        : CODEX_RECONNECT_STALL_TIMEOUT_MS;
       armReconnectStallSlice();
     }
     function restoreReconnectStall(
       turnId: string,
       turnGeneration: number,
       remainingMs: number,
+      capacityRetry?: CodexCapacityRetry,
     ): void {
       if (reconnectStallTimer || reconnectStallRemainingMs > 0) return;
       if (
@@ -8834,9 +8855,10 @@ assertRouteCurrent();
       ) return;
       reconnectStallTurnId = turnId;
       reconnectStallTurnGeneration = turnGeneration;
+      reconnectStallCapacityRetry = capacityRetry;
       reconnectStallRemainingMs = Math.max(
         1,
-        Math.min(remainingMs, CODEX_RECONNECT_STALL_TIMEOUT_MS),
+        Math.min(remainingMs, capacityRetry ? CODEX_CAPACITY_STALL_TIMEOUT_MS : CODEX_RECONNECT_STALL_TIMEOUT_MS),
       );
       armReconnectStallSlice();
     }
@@ -8899,6 +8921,7 @@ assertRouteCurrent();
       logLabel?: string;
       ignorePendingTools?: boolean;
       allowPendingTurnStart?: boolean;
+      capacityRetry?: CodexCapacityRetry;
     }): void {
       if (closed) return;
       const pendingTurnId =
@@ -8912,8 +8935,9 @@ assertRouteCurrent();
         upstreamIdleLastEventAt > 0 ? Date.now() - upstreamIdleLastEventAt : null;
       const turnId = currentTurnId ?? pendingTurnId;
       const timeoutReason = opts?.reason ?? 'upstream_response_idle_timeout';
+      const reconnectTimeout = timeoutReason === 'codex_reconnect_stalled' || opts?.capacityRetry !== undefined;
       const deferTurnCleanupUntilInterrupt =
-        timeoutReason === 'codex_reconnect_stalled' ||
+        reconnectTimeout ||
         timeoutReason === 'upstream_response_idle_timeout';
       if (deferTurnCleanupUntilInterrupt && !pendingTurnId && turnId) {
         // Keep Session.isTurnRunning() true until the interrupt ACK (or the
@@ -8943,6 +8967,8 @@ assertRouteCurrent();
               'the turn was interrupted automatically to avoid hanging forever. ' +
               'You can send the next message to continue.'),
           isTerminal: true,
+          ...(opts?.capacityRetry ? { codexErrorInfo: 'serverOverloaded' } : {}),
+          ...(opts?.capacityRetry?.errorStatus !== undefined ? { errorStatus: opts.capacityRetry.errorStatus } : {}),
           idleMs,
           lastEventType: upstreamIdleLastEventType,
           msSinceLastEvent: msSinceLast,
@@ -8951,9 +8977,7 @@ assertRouteCurrent();
       };
       // Publish a reconnect timeout only after interrupt settles: a late successful
       // completion must win, and recovery must not race the still-running turn.
-      const deferTimeoutError =
-        timeoutReason === 'codex_reconnect_stalled' &&
-        !pendingTurnId && !!turnId;
+      const deferTimeoutError = reconnectTimeout && !pendingTurnId && !!turnId;
       const interruptedSend = overloadRetry;
       let timeoutEmitted = false;
       const emitTimeout = (settled = false): void => {
@@ -12867,7 +12891,7 @@ assertRouteCurrent();
         const idLessCapacityError =
           params.turnId === ''
           && isTerminalError
-          && parseOverloadError(
+          && parseCodexOverloadError(
             params.error?.message ?? '',
             extractNonSecretErrorSignals(params.error?.message ?? '').errorStatus,
             codexErrorInfoTag(params.error?.codexErrorInfo),
@@ -12954,7 +12978,8 @@ assertRouteCurrent();
             parseReconnectAttemptMessage(rawMessage) !== null;
           // The upstream-idle watchdog bounds native compaction. A later
           // reconnect notice must not reintroduce the short retry deadline.
-          if (!isAuthRelatedErrorMessage(rawMessage) && !isRateLimitBackoff && !isCompactionReconnect) {
+          if (!isAuthRelatedErrorMessage(rawMessage) && !isRateLimitBackoff && !isCompactionReconnect &&
+              !(reconnectStallCapacityRetry && reconnectStallTurnId === (params.turnId || currentTurnId))) {
             const decision = turnRetryTracker.track(
               params.turnId || currentTurnId || '(pending)',
               Date.now(),
@@ -13033,6 +13058,12 @@ assertRouteCurrent();
           rt: translatorRt,
           log,
           onSamplingAttemptFailed: () => assistantReplyByTurn.delete(effectiveParams.turnId),
+          onCapacityRetry: (retry) => {
+            if (isTransportError || !targetsCurrentTurn) return;
+            // An id-less notice cannot prove it belongs to an already admitted turn.
+            if (!retry.turnId && !idLessCapacityTargetsActiveTurn) return;
+            armReconnectStall(retry.turnId ?? currentTurnId, retry);
+          },
           tryTakeOverOverload: () => {
             // 只接管 app-server 本来就不重试的容量拒绝(原始 willRetry !== true)。
             // TurnRetryTracker 把持续 retry 升级成终态的那条路径不接管：那说明
@@ -14192,6 +14223,7 @@ assertRouteCurrent();
             )
           : null;
         const reconnectGenerationAtStop = reconnectStallTurnGeneration;
+        const capacityRetryAtStop = reconnectStallCapacityRetry;
         let watchdogActivityVersionAtStop = 0;
         let watchdogsRestored = false;
         const restoreWatchdogsIfStillRunning = (): void => {
@@ -14216,6 +14248,7 @@ assertRouteCurrent();
               turnId,
               reconnectGenerationAtStop,
               reconnectRemainingAtStop,
+              capacityRetryAtStop,
             );
           }
         };

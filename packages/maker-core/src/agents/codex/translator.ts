@@ -44,6 +44,8 @@ import {
   formatOverloadRetryMessage,
   parseOverloadError,
 } from '../shared/overload-error.js';
+import type { CodexCapacityRetry } from '../base-agent.js';
+import { isStreamInterruptedErrorMessage, UPSTREAM_STREAM_INTERRUPTED_REASON } from '../shared/stream-interrupt-error.js';
 import {
   CONTEXT_OVERFLOW_REASON,
   isContextOverflowErrorMessage,
@@ -363,6 +365,7 @@ export interface CodexTranslateContext {
   approvalDenialReason?: string;
   /** A failed sample cannot remain the adapter's successful final-text fallback. */
   onSamplingAttemptFailed?: () => void;
+  onCapacityRetry?: (info: CodexCapacityRetry) => void;
   /**
    * Maker Memory flush 观察器 — codex contextCompaction completed 时调,
    * controller 重置 fired 阈值 (compact 后 context 又有空间, 可重新触发)。
@@ -591,6 +594,13 @@ export interface ClassifiedCodexError {
   data: Record<string, unknown> & { message: string };
 }
 
+export function parseCodexOverloadError(message: string, status?: number, tag?: string) {
+  if (tag === 'server_overloaded' || /\bserver_(?:is_)?overloaded\b|\bserver (?:is )?overloaded\b/i.test(message)) {
+    return { kind: 'capacity' } as const;
+  }
+  return parseOverloadError(message, status, tag);
+}
+
 /**
  * ErrorNotification 与 turn/completed.turn.error 共用的结构化分类。
  * 默认只消费 Codex wire schema 的 message + codexErrorInfo；stderr 不参与判定。
@@ -608,13 +618,24 @@ export function classifyCodexError(error: {
     /\bauthentication_(?:error|failed)\b|\binvalid[\s_-]*api[\s_-]*key\b|\bapi key not valid\b/i.test(
       rawMessage,
     );
-  const message = redactSensitiveText(rawMessage);
+  const safeMessage = redactSensitiveText(rawMessage);
   const signals = extractNonSecretErrorSignals(rawMessage);
-  const errorStatus =
-    signals.errorStatus ?? (hasMissingBearer || hasAuthErrorMarker ? 401 : undefined);
   const errorInfoTag = codexErrorInfoTag(error?.codexErrorInfo);
-  const overload = parseOverloadError(message, signals.errorStatus, errorInfoTag);
+  const overload = parseCodexOverloadError(safeMessage, signals.errorStatus, errorInfoTag);
   const isCapacityError = overload?.kind === 'capacity';
+  const info = error?.codexErrorInfo;
+  const gatewayStatus = info && typeof info === 'object' &&
+    (errorInfoTag === 'httpConnectionFailed' || errorInfoTag === 'responseStreamConnectionFailed' ||
+      errorInfoTag === 'responseStreamDisconnected' || errorInfoTag === 'responseTooManyFailedAttempts')
+    ? (Object.values(info)[0] as { httpStatusCode?: unknown } | null)?.httpStatusCode
+    : undefined;
+  const upstreamStatus = gatewayStatus === 502 || gatewayStatus === 503 || gatewayStatus === 504
+    ? gatewayStatus : undefined;
+  const capacityStatus = isCapacityError ? /\bHTTP[ \t]+(50[234])\b/i.exec(safeMessage)?.[1] : undefined;
+  const errorStatus = signals.errorStatus ?? (hasMissingBearer || hasAuthErrorMarker ? 401 :
+    upstreamStatus ?? (capacityStatus ? Number(capacityStatus) : undefined));
+  const message = upstreamStatus !== undefined && !new RegExp(`\\b${upstreamStatus}\\b`).test(safeMessage)
+    ? `${safeMessage} (HTTP ${upstreamStatus})` : safeMessage;
   // 过载文案常顺带一句 rate limit exceeded（如 Kimi 的 `rate limit exceeded: The
   // engine is currently overloaded`）。那是容量问题，不是账号用量上限：保留
   // usageLimit 会让续跑判定拒掉这一轮，也让限额自动继续误接管。
@@ -628,7 +649,12 @@ export function classifyCodexError(error: {
       ? REMOTE_COMPACT_ENCRYPTED_CONTENT_REASON
       : errorInfoTag === 'contextWindowExceeded' || isContextOverflowErrorMessage(message)
         ? CONTEXT_OVERFLOW_REASON
-        : undefined;
+        // A terminal stream failure is display-only; HTTP and auth keep their own recovery paths.
+        : errorStatus === undefined && !usageLimit && errorInfoTag !== 'unauthorized' &&
+          errorInfoTag !== 'usageLimitExceeded' && !parseReconnectAttemptMessage(message) &&
+          isStreamInterruptedErrorMessage(message)
+          ? UPSTREAM_STREAM_INTERRUPTED_REASON
+          : undefined;
   return {
     message,
     ...(errorStatus !== undefined ? { errorStatus } : {}),
@@ -675,7 +701,20 @@ export function translateErrorNotification(
   // retry 或用户修复登录态后的后续事件。
   const isAuthMissing = isAuthMissingErrorMessage(safeMessage, errorStatus);
   if (params.willRetry && !isAuthMissing) {
-    ctx.log.warn('codex error (will retry)', { message: safeMessage, threadId: params.threadId, turnId: params.turnId });
+    ctx.log.warn('codex error (will retry)', {
+      message: safeMessage,
+      threadId: params.threadId,
+      turnId: params.turnId,
+      ...(classified.errorInfoTag ? { codexErrorInfo: classified.errorInfoTag } : {}),
+      ...(errorStatus !== undefined ? { errorStatus } : {}),
+      ...(classified.reason ? { reason: classified.reason } : {}),
+    });
+    if (isCapacityError) {
+      ctx.onCapacityRetry?.({
+        ...(params.turnId ? { turnId: params.turnId } : {}),
+        ...(errorStatus !== undefined ? { errorStatus } : {}),
+      });
+    }
     // Codex 自带明确的有限重连进度时，每档都透出，让 UI 从 1/5 持续更新到 5/5。
     // 这是非终止状态：turn 仍由 app-server 继续，不结束也不另起一次不安全的请求重放。
     if (assistantAttemptFailure || parseReconnectAttemptMessage(safeMessage)) {

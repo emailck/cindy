@@ -377,6 +377,12 @@ export interface CodexSessionMcpConfigInput {
   vendorOptions?: Record<string, unknown>;
 }
 
+/** Capacity retry observed on a native Codex turn, without an upstream payload. */
+export interface CodexCapacityRetry {
+  turnId?: string;
+  errorStatus?: number;
+}
+
 export interface CodexExtraSpawnConfig {
   extraArgs: string[];
   extraEnv: Record<string, string>;

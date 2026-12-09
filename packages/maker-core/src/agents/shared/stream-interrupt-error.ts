@@ -1,6 +1,7 @@
 /**
  * 流式输出中途被掐断 —— LiteLLM / OpenAI Responses 前门把空壳
- * `error` / `response.failed` 事件填成 `Response API in-stream error`。
+ * `error` / `response.failed` 事件填成 `Response API in-stream error`；
+ * 也包括 Codex 提前闭流与 Responses 流内终态失败的精确文案。
  *
  * **只负责识别与展示**，不驱动自动续跑。过载 / 网络类才走自动重试；
  * 这族错误在大上下文的 Grok 上常常连打几次仍失败，换模型才是逃生口。
@@ -13,10 +14,10 @@
 export const UPSTREAM_STREAM_INTERRUPTED_REASON = 'upstream-stream-interrupted';
 
 /**
- * LiteLLM 在 Responses 流里收到没有 message 的 error 事件时写死的 fallback。
- * 这句足够独特，不认裸 `500` / 裸 `API error`。
+ * 保留 LiteLLM 的包装识别；Codex 文案首尾锚定，避免吞掉重连进度或 HTTP 错误。
  */
-const STREAM_INTERRUPTED_RE = /Response API in-stream error/i;
+const STREAM_INTERRUPTED_RE =
+  /Response API in-stream error|^\s*(?:stream disconnected before completion:\s*stream closed before response\.completed|The request failed during streaming\.?)\s*$/i;
 
 /** 是否是 Responses / LiteLLM 流中途被掐的空壳错误。 */
 export function isStreamInterruptedErrorMessage(message: string): boolean {

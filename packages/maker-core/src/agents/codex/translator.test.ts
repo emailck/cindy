@@ -594,6 +594,48 @@ describe('Codex generation timing', () => {
 });
 
 describe('translateErrorNotification', () => {
+  // 3402ec1c2b: native retry notices used to lose capacity diagnostics or depend on old wording.
+  it.each([
+    ['Upstream request failed: server_overloaded (HTTP 503)', undefined],
+    ['The server is overloaded. Please try again later.', undefined],
+    ['Upstream request failed (HTTP 503)', 'serverOverloaded'],
+  ] as const)('keeps the first capacity retry quiet and records its classification: %s', async (message, codexErrorInfo) => {
+    const q = createAsyncQueue<AgentEvent>();
+    const ctx = makeCtx(newCodexRuntimeState());
+    const warn = vi.fn();
+    const onCapacityRetry = vi.fn();
+    const options = { ...ctx, log: { ...ctx.log, warn }, onCapacityRetry };
+    translateErrorNotification(makeParams({ willRetry: true, message, codexErrorInfo }), q, options);
+    expect(await collect(q)).toEqual([]);
+    const status = message.includes('503') ? { errorStatus: 503 } : {};
+    expect.soft(onCapacityRetry).toHaveBeenCalledWith({ turnId: 'turn-a', ...status });
+    expect(warn).toHaveBeenCalledWith('codex error (will retry)', expect.objectContaining({
+      reason: 'upstream-overload', ...(codexErrorInfo ? { codexErrorInfo } : {}), ...status,
+    }));
+  });
+
+  // d0465c5cb8: the generic terminal event lacked a reason; explicit reconnect/HTTP status keep their paths.
+  it.each([
+    'The request failed during streaming.',
+    'stream disconnected before completion: stream closed before response.completed',
+  ])('classifies a terminal stream error without swallowing HTTP recovery: %s', async message => {
+    const q = createAsyncQueue<AgentEvent>();
+    const error = { responseStreamDisconnected: { httpStatusCode: null } };
+    translateErrorNotification(
+      makeParams({ willRetry: false, message, codexErrorInfo: error }),
+      q, makeCtx(newCodexRuntimeState()),
+    );
+    expect(await collect(q)).toEqual([expect.objectContaining({
+      type: 'error', data: expect.objectContaining({ reason: 'upstream-stream-interrupted', isTerminal: true }),
+    })]);
+    expect(classifyCodexError({ message: `Reconnecting... 1/5 (${message})` }).reason).toBeUndefined();
+    const with502 = classifyCodexError({
+      message, codexErrorInfo: { responseStreamDisconnected: { httpStatusCode: 502 } },
+    });
+    expect(with502.errorStatus).toBe(502);
+    expect(with502.reason).toBeUndefined();
+  });
+
   it('redacts producer logs and preserves non-secret error signals', async () => {
     const rt = newCodexRuntimeState();
     const warnings: Record<string, unknown>[] = [];

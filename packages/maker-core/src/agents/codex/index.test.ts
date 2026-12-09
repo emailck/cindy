@@ -32089,6 +32089,47 @@ describe('CodexAgent reconnect-stall watchdog', () => {
     } as never);
   }
 
+  // 3402ec1c2b: generic reconnect fixtures missed an overload retry without numbered progress.
+  it('bounds a native capacity retry to 30s without replaying or interrupting another turn', async () => {
+    vi.useFakeTimers();
+    try {
+      const { host, handle, handlers, seen } = await startReconnectTurn(
+        new CodexAgent(createDeps()), 'session-capacity-retry',
+      );
+      emitReconnect(handlers, 1);
+      await vi.advanceTimersByTimeAsync(5_000);
+      const retry = {
+        threadId: 'start-thread-id',
+        turnId: 'turn-1',
+        willRetry: true,
+        error: { message: 'Upstream request failed: server_overloaded', codexErrorInfo: 'serverOverloaded' },
+      } as const;
+      handlers.error?.(retry);
+      await vi.advanceTimersByTimeAsync(29_999);
+      handlers.error?.(retry);
+      expect(handle.isTurnRunning?.()).toBe(true);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(seen).toContainEqual(expect.objectContaining({
+        type: 'error',
+        data: expect.objectContaining({ reason: 'upstream-overload', codexErrorInfo: 'serverOverloaded', isTerminal: true }),
+      }));
+      expect(handle.isTurnRunning?.()).toBe(false);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnStart)).toHaveLength(1);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnInterrupt)).toEqual([
+        [Method.TurnInterrupt, expect.objectContaining({ turnId: 'turn-1' })],
+      ]);
+      await handle.send({ type: 'user', content: 'Next' });
+      handlers.turnStarted?.({ threadId: 'start-thread-id', turn: { id: 'turn-2' } } as never);
+      handlers.error?.(retry);
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(handle.isTurnRunning?.()).toBe(true);
+      expect(host.request.mock.calls.filter(([method]) => method === Method.TurnInterrupt)).toHaveLength(1);
+      await handle.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it.each([true, false])('lets native compaction finish before applying reconnect timeout (reconnect first: %s)', async (reconnectFirst) => {
     vi.useFakeTimers();
     vi.stubEnv('XDT_CODEX_IDLE_TIMEOUT_MS', '600000');
