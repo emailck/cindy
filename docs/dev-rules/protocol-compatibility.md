@@ -2063,6 +2063,8 @@ handler 无 sender 依赖；不加入共享任务访客白名单，不进入自�
 
 ## 远程 Agent：Agent 在另一台电脑运行
 
+CLI 宿主正常退出时，经现有路由尽力向仍获授权的已接纳对端发送 `link-close`（`reason: 'shutdown'`），账号失效、关闭远程访问、分享撤权或握手失败不发送该通知。
+
 Claude Stop 可在现有 `done` 或非终态 `status` 的 `data` 中附带可选
 `discardedSteerMessageUuids: string[]`，格式与官方 Desktop 一致。每项对应此前
 `steer` 的既有 `options.messageUuid`；仅在宿主停止持有缓冲插话的旧 Query 时报告。

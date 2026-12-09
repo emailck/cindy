@@ -80,10 +80,10 @@ void runCli(process.argv.slice(2), {
       const host = await createCliHost(context, { auth });
       return {
         ...host,
-        async stop() {
+        async stop(reason) {
           // Stop consumers first, then persist any authoritative rotation result.
           // The caller holds profile.lock throughout this drain.
-          try { await host.stop(); }
+          try { await host.stop(reason); }
           finally { await auth.drain(); }
         },
       };

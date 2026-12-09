@@ -8,12 +8,12 @@ import { createHash } from 'node:crypto';
 import WebSocket from 'ws';
 import { wireAsyncInboundDispatch, DeviceLinkClient, DEVICE_LINK_CAPABILITY_BACKGROUND_LINK_V1, REMOTE_AGENT_CHANNEL,
   PROTOCOL_VERSION, isScopedPeer, parseProviderSharePeer, PROVIDER_SHARE_RELAY_CAPABILITY, type Envelope, type InvokePayload, type InvokeResultPayload,
-  type LinkOpenPayload, type DeviceLinkClientOptions } from '@cindy/device-link';
+  type LinkOpenPayload, type DeviceLinkClientOptions, type WsLike } from '@cindy/device-link';
 import { DEFAULT_REMOTE_AGENT_LIMITS } from '@cindy/remote-agent-host/limits';
 import { createRemoteAgentHost, hostedStartOptions } from '@cindy/remote-agent-host';
 import type { HostCommandContext } from '../cli';
 import { readConfig } from '../config';
-import type { HostLifecycle } from '../lifecycle';
+import type { HostLifecycle, HostStopReason } from '../lifecycle';
 import { quietRuntimeLogger } from './claude';
 import { startupDiagnostics } from './startupDiagnostics';
 import { createProvider } from './provider';
@@ -38,6 +38,8 @@ export interface CliHostOptions {
 const channels = [SHARE_INSIGHTS_CHANNEL, REMOTE_AGENT_CHANNEL, 'maker:provider:list', 'maker:list-available-agents', 'maker:get-capabilities', 'maker:agent:status',
   CLAUDE_SUBSCRIPTION_USAGE_CHANNEL];
 const allowlistHash = createHash('sha256').update([...channels].sort().join('\n')).digest('hex');
+const SHUTDOWN_DRAIN_MS = 1_000;
+type RelaySocket = WsLike & { readonly readyState?: number };
 
 /** Relay-only same-account provider. All project tools run through the shared host's reverse tunnel. */
 export async function createCliHost(context: HostCommandContext, options: CliHostOptions): Promise<HostLifecycle> {
@@ -114,6 +116,9 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
       models: async kind => kind === provider.kind ? [...provider.modelIds] : [],
     },
   });
+  const createWebSocket: DeviceLinkClientOptions['createWebSocket'] = options.createWebSocket ?? ((url, headers) => new WebSocket(url, { headers }));
+  let latestSocketAttempt: ReturnType<typeof createWebSocket> | undefined;
+  let relaySocket: RelaySocket | undefined;
   const client: DeviceLinkClient = new DeviceLinkClient({
     getWsUrl: () => context.endpoints.deviceLinkApiBaseUrl.replace(/^http/, 'ws').replace(/\/$/, '') + '/api/device-link/ws',
     getToken: async () => {
@@ -122,7 +127,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
         if (client.getConnectionIssue()?.kind === 'auth-failed') await (authRecovery ?? options.auth.refresh());
         const token = await options.auth.getToken();
         accountReady = !!token && options.auth.captureOwner() === owner;
-        if (options.auth.captureOwner() !== owner) { void stop(); return null; }
+        if (options.auth.captureOwner() !== owner) { void stop('failure'); return null; }
         return token;
       } catch (error) { accountReady = false; throw error; }
     },
@@ -130,18 +135,23 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
       appVersion: metadata.version, remoteControlEnabled: enabled && authenticated && accountReady, busy: host.turnRunningControllers().length > 0,
       capabilities: provider.sharing?.supported ? [PROVIDER_SHARE_RELAY_CAPABILITY] : [],
     }),
-    createWebSocket: options.createWebSocket ?? ((url, headers) => new WebSocket(url, { headers })),
+    async createWebSocket(url, headers) {
+      const attempt = latestSocketAttempt = createWebSocket(url, headers);
+      const socket = await attempt;
+      if (attempt === latestSocketAttempt) relaySocket = socket;
+      return socket;
+    },
     // Transport diagnostics can include payload details; emit only our fixed lifecycle messages.
     logger: { debug() {}, info() {}, warn() {}, error() {} },
   });
   let authRecovery: Promise<void> | undefined;
   const offIssue = client.onConnectionIssue(issue => {
-    if (issue?.kind === 'device-removed') { accountReady = false; void stop(); return; }
+    if (issue?.kind === 'device-removed') { accountReady = false; void stop('failure'); return; }
     if (issue?.kind !== 'auth-failed') return;
     accountReady = false;
     if (authRecovery) return;
     authRecovery = options.auth.refresh().then(ok => {
-      if (options.auth.captureOwner() !== owner) { void stop(); return; }
+      if (options.auth.captureOwner() !== owner) { void stop('failure'); return; }
       if (ok && current()) client.connectNow('refreshed-after-auth-failure');
     }).catch(() => undefined).finally(() => { authRecovery = undefined; });
   });
@@ -259,24 +269,49 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
     } else if (frame.kind === 'link-close') admitted.delete(frame.src);
     else if (frame.kind === 'invoke') return invoke(frame);
   }, () => context.error('Remote request dispatch failed.'));
-  const abort = () => { void stop(); };
-  function stop(): Promise<void> {
+  async function notifyShutdown(peers: string[]): Promise<void> {
+    if (!peers.length || client.getStatus() !== 'online' || options.auth.captureOwner() !== owner
+      || !enabled || !authenticated || !accountReady) return;
+    const socket = relaySocket;
+    const socketClosing = () => socket?.readyState !== undefined && socket.readyState !== WebSocket.OPEN;
+    if (socketClosing()) return;
+    const bufferedBefore = socket?.bufferedAmount ?? 0;
+    for (const peer of peers) {
+      try { client.closeLink(peer, 'shutdown', 'inbound'); }
+      catch { /* One lost notice must not prevent notifying the other peers. */ }
+    }
+    // Wait only for newly queued writes on this relay socket, never for a peer ACK.
+    if (!socket || socketClosing() || (socket.bufferedAmount ?? 0) <= bufferedBefore) return;
+    await new Promise<void>(resolve => {
+      const deadline = setTimeout(done, SHUTDOWN_DRAIN_MS);
+      const poll = setInterval(() => {
+        if (relaySocket !== socket || socketClosing() || client.getStatus() !== 'online' || !socket.bufferedAmount) done();
+      }, 25);
+      function done() { clearTimeout(deadline); clearInterval(poll); resolve(); }
+    });
+  }
+  const abort = () => { void stop('shutdown'); };
+  function stop(reason: HostStopReason): Promise<void> {
     if (stopped) return stopped;
+    const peers = reason === 'shutdown' && client.getStatus() === 'online' ? [...admitted].filter(authorized) : [];
     active = false;
     if (timer) clearInterval(timer);
     if (shareTimer) clearInterval(shareTimer);
     signal?.removeEventListener('abort', abort);
-    off(); offIssue(); admitted.clear(); guestGrants.clear(); replies.clear(); client.stop();
-    const disposal = Promise.resolve(stopControl?.()).finally(() => host.dispose()).finally(() => provider.dispose()).finally(() => ledger.flush()).finally(() => diagnostics.flush()).finally(resolveStopped);
-    stopped = disposal;
-    return disposal;
+    off(); offIssue(); admitted.clear(); guestGrants.clear(); replies.clear();
+    stopped = Promise.resolve().then(async () => {
+      try { await notifyShutdown(peers); } catch { /* Shutdown notice is best effort. */ }
+      client.stop();
+      await stopControl?.();
+    }).finally(() => host.dispose()).finally(() => provider.dispose()).finally(() => ledger.flush()).finally(() => diagnostics.flush()).finally(resolveStopped);
+    return stopped;
   }
   return {
     async start(startSignal) {
       if (stopped) throw new Error('Host already stopped.');
       if (active) return;
       signal = startSignal;
-      if (signal.aborted) { await stop(); return; }
+      if (signal.aborted) { await stop('shutdown'); return; }
       active = true;
       signal.addEventListener('abort', abort, { once: true });
       timer = setInterval(() => {
@@ -285,12 +320,14 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
         void (async () => {
           const config = options.loadConfig ? await options.loadConfig() : (await readConfig(context.dataDir)).effective;
           enabled = config.remoteAccessEnabled;
-          if (!current()) { await stop(); return; }
+          if (!current()) { await stop('failure'); return; }
           if (Date.now() - lastAuthProbe > 30_000) {
             lastAuthProbe = Date.now(); authenticated = await provider.isAuthenticated();
           }
+          if (!active) return;
           if (!enabled || !authenticated || !accountReady) { admitted.clear(); await host.abortControllers(() => true); }
           else await host.abortControllers(peer => isScopedPeer(peer) && !authorized(peer));
+          if (!active) return;
           if (client.getStatus() === 'online') {
             const presence = { remoteControlEnabled: enabled && authenticated && accountReady, busy: host.turnRunningControllers().length > 0 };
             if (!publishedPresence || publishedPresence.remoteControlEnabled !== presence.remoteControlEnabled || publishedPresence.busy !== presence.busy) {
@@ -302,6 +339,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
             else if (client.getStatus() === 'online') reply(pending.peer, pending.id, pending.result);
           }
         })().catch(() => {
+          if (!active) return;
           enabled = false; admitted.clear(); void host.abortControllers(() => true);
           if (client.getStatus() === 'online') {
             try { client.sendPresence({ remoteControlEnabled: false }); publishedPresence = undefined; } catch { /* Reconnect hello carries the disabled state. */ }
@@ -311,7 +349,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
       }, 1_000);
       client.start();
       try { await client.waitUntilOnline(30_000); }
-      catch { await stop(); throw new Error('Cindy relay handshake did not complete. Check authentication and network, then restart serve.'); }
+      catch { await stop('failure'); throw new Error('Cindy relay handshake did not complete. Check authentication and network, then restart serve.'); }
       if (current() && provider.sharing && process.platform !== 'win32') {
         shareManager = createShareManager({ ledger, ownerScope: storageScope, providerId: provider.id, providerName: provider.view(true).name,
           deviceId: () => client.getSelfDeviceId(), current, enabled: () => enabled && authenticated && accountReady,
@@ -361,7 +399,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
       }
       if (current()) context.output(`Cindy provider online (same-account ${provider.kind}, relay transport).`);
     },
-    stop,
+    stop: (reason = 'shutdown') => stop(reason),
     waitUntilStopped: () => stoppedPromise,
   };
 }

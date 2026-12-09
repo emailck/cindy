@@ -289,8 +289,8 @@ describe('foreground lifecycle', () => {
     expect(signals.listenerCount('SIGINT')).toBe(0);
   });
   it('fatal runtime failure exits through stop rather than waiting forever', async () => {
-    const events: string[] = [];
-    await expect(serveHost({ start: async () => {}, stop: async () => { events.push('stop'); }, waitUntilStopped: async () => { throw new Error('relay fatal'); } }, { signals: new EventEmitter() })).rejects.toThrow('relay fatal');
-    expect(events).toEqual(['stop']);
+    const reasons: unknown[] = [];
+    await expect(serveHost({ start: async () => {}, stop: async (reason?: unknown) => { reasons.push(reason); }, waitUntilStopped: async () => { throw new Error('relay fatal'); } }, { signals: new EventEmitter() })).rejects.toThrow('relay fatal');
+    expect(reasons).toEqual(['failure']);
   });
 });

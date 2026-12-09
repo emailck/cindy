@@ -28,11 +28,13 @@ export async function withProfileLock<T>(dataDir: string, action: (signal: Abort
   }
 }
 
+export type HostStopReason = 'shutdown' | 'failure';
+
 export interface HostLifecycle {
   /** Must honor abort during startup. Reject startup instead of reporting a partial connection as ready. */
   start(signal: AbortSignal): Promise<void>;
-  /** Idempotent; releases relay, engine, credential/session resources even after failed startup. */
-  stop(): Promise<void>;
+  /** Idempotent; defaults to graceful shutdown. Failure only releases resources. */
+  stop(reason?: HostStopReason): Promise<void>;
   /** Rejects on fatal runtime failure, resolves on runtime shutdown. */
   waitUntilStopped?(): Promise<void>;
 }
@@ -50,6 +52,7 @@ export async function serveHost(hostOrFactory: HostLifecycle | (() => Promise<Ho
   signals.on('SIGINT', requestStop);
   signals.on('SIGTERM', requestStop);
   let host: HostLifecycle | undefined;
+  let failed = false;
   try {
     host = typeof hostOrFactory === 'function' ? await hostOrFactory() : hostOrFactory;
     if (!controller.signal.aborted) await host.start(controller.signal);
@@ -58,11 +61,19 @@ export async function serveHost(hostOrFactory: HostLifecycle | (() => Promise<Ho
       await (host.waitUntilStopped ? Promise.race([stopped, host.waitUntilStopped()]) : stopped);
     }
   } catch (error) {
-    if (!controller.signal.aborted) throw error;
+    if (!controller.signal.aborted) {
+      failed = true;
+      throw error;
+    }
   } finally {
-    controller.abort();
-    try { await host?.stop(); }
-    finally {
+    try {
+      // On failure, latch the stop reason before the abort listener can announce a restart.
+      if (!failed) controller.abort();
+      const cleanup = failed ? host?.stop('failure') : host?.stop();
+      controller.abort();
+      await cleanup;
+    } finally {
+      controller.abort();
       signals.removeListener('SIGINT', requestStop);
       signals.removeListener('SIGTERM', requestStop);
     }

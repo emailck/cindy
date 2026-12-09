@@ -36,6 +36,7 @@ import type { ClaudeRateLimitsRead } from './claude-quota';
 
 class Socket implements WsLike {
   sent: Envelope[] = [];
+  bufferedAmount = 0;
   private handlers = new Map<string, Array<(...args: unknown[]) => void>>();
   private waiting = new Map<string, (value: unknown) => void>();
   send(data: string) {
@@ -85,12 +86,13 @@ async function harness(startSession?: (options: StartSessionOptions) => Promise<
   const host = await createCliHost({ dataDir, region: 'global', endpoints: HOST_ENDPOINTS,
     config, output, error: diagnostics }, { auth, createProvider: async () => provider, loadConfig: async () => config,
     createWebSocket: () => { const socket = new Socket(); sockets.push(socket); return socket; } });
-  const start = host.start(new AbortController().signal);
+  const lifecycle = new AbortController();
+  const start = host.start(lifecycle.signal);
   await vi.advanceTimersByTimeAsync(0);
   expect(output).not.toHaveBeenCalled();
   sockets[0].ack(); await start;
   const open = () => sockets.at(-1)!.request('link-open', 'link', { controllerName: 'desktop', protocolVersion: PROTOCOL_VERSION, appVersion: '1.0.0' });
-  return { host, provider, sockets, output, diagnostics, auth, config, open, dataDir, setOwner: (next: string | null) => { owner = next; } };
+  return { host, provider, sockets, output, diagnostics, auth, config, open, dataDir, abort: () => lifecycle.abort(), setOwner: (next: string | null) => { owner = next; } };
 }
 
 async function shareHarness(prepareData?: (dir: string) => Promise<void>) {
@@ -113,6 +115,69 @@ async function shareHarness(prepareData?: (dir: string) => Promise<void>) {
 }
 
 describe('Node provider host', () => {
+  // 9bf023e347: createCliHost must notify both admitted routes before closing
+  // its socket. Existing admission/revocation tests do not exercise shutdown.
+  it.each([
+    { shutdown: 'stop', scenario: 'notifies both admitted routes and stops at the drain deadline' },
+    { shutdown: 'abort', scenario: 'continues after one peer send fails and stops once the buffer drains' },
+  ] as const)('$scenario on $shutdown', async ({ shutdown }) => {
+    const [shareId, memberId] = [randomUUID(), randomUUID()];
+    const joinedAt = new Date().toISOString();
+    const route = { shareId, source: { role: 'guest', memberId }, target: { role: 'host' } } as const;
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ shares: [{
+      shareId, providerId: 'anthropic', providerLabel: 'Test', hostDeviceId: 'host', createdAt: joinedAt, requests: [],
+      members: [{ memberId, displayName: 'Guest', avatarUrl: null, region: 'global', joinedAt, status: 'active' }],
+    }] })));
+    const h = await shareHarness();
+    const socket = h.sockets[0];
+    const close = vi.spyOn(socket, 'close');
+    const send = socket.send.bind(socket);
+    vi.spyOn(socket, 'send').mockImplementation(data => {
+      const frame = JSON.parse(data) as Envelope;
+      if (shutdown === 'abort' && frame.kind === 'link-close' && frame.dst === 'desktop') throw new Error('fixture send failed');
+      send(data);
+      if (frame.kind === 'link-close') socket.bufferedAmount += Buffer.byteLength(data);
+    });
+    try {
+      h.open();
+      socket.push({ v: PROTOCOL_VERSION, kind: 'link-open', id: 'guest-link', src: 'guest-device', dst: 'host', providerShare: route,
+        payload: { controllerName: 'Guest', protocolVersion: PROTOCOL_VERSION, appVersion: '1' } });
+      socket.request('link-open', 'invalid-link', { protocolVersion: -1 }, 'unadmitted');
+      await vi.advanceTimersByTimeAsync(0);
+      const accepted = socket.sent.filter(frame => frame.kind === 'link-accept');
+      expect(accepted.map(frame => frame.dst)).toEqual(['desktop', 'guest-device']);
+      const stopping = shutdown === 'stop' ? h.host.stop() : h.host.waitUntilStopped?.();
+      if (shutdown === 'abort') h.abort();
+      await vi.advanceTimersByTimeAsync(0);
+      const expected = shutdown === 'stop' ? accepted : accepted.slice(1);
+      expect(socket.sent.filter(frame => frame.kind === 'link-close').map(({ dst, providerShare, payload }) => ({ dst, providerShare, payload })))
+        .toEqual(expected.map(({ dst, providerShare }) => ({ dst, providerShare, payload: { reason: 'shutdown' } })));
+      expect(close).not.toHaveBeenCalled();
+      if (shutdown === 'abort') socket.bufferedAmount = 0;
+      await vi.advanceTimersByTimeAsync(shutdown === 'stop' ? 1_000 : 25);
+      await stopping;
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      socket.bufferedAmount = 0;
+      await vi.advanceTimersByTimeAsync(1_000);
+      await h.host.stop();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not announce a restart when the owner becomes invalid with a link still admitted', async () => {
+    const h = await harness();
+    try {
+      h.open();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(h.sockets[0].sent).toContainEqual(expect.objectContaining({ kind: 'link-accept', dst: 'desktop' }));
+      h.setOwner(null);
+      await vi.advanceTimersByTimeAsync(1_000);
+      await h.host.waitUntilStopped?.();
+      expect(h.sockets[0].sent.filter(frame => frame.kind === 'link-close')).toEqual([]);
+    } finally { await h.host.stop(); }
+  });
+
   // 994e9d540b, integration with fake HTTP and relay: a single roster 429 must
   // suppress both refresh sources and still let the already-trusted roster expire.
   it.each(['seconds', 'date'] as const)('honors a %s Retry-After without extending the roster or replaying writes', async header => {
