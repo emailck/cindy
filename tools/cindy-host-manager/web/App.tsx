@@ -1093,10 +1093,11 @@ export function App({
                 </div>
 
                 <div className="hero-actions">
-                  {(["start", "stop", "restart", "check"] as const).map(
+                  {(["start", "stop", "restart", "check", "archive"] as const).map(
                     (value) => (
                       <button
                         key={value}
+                        title={value === "archive" ? t("archiveHint") : undefined}
                         className={
                           value === "start" && instance.state !== "running"
                             ? "primary"
@@ -1109,7 +1110,8 @@ export function App({
                           instance.state === "busy" ||
                           (value === "start" && instance.state === "running") ||
                           ((value === "stop" || value === "restart") &&
-                            instance.state !== "running")
+                            instance.state !== "running") ||
+                          (value === "archive" && instance.state !== "stopped")
                         }
                         onClick={() =>
                           void run(async () => {

@@ -341,6 +341,15 @@ export class DockerRuntimeAdapter implements DockerRuntime {
   async stop(instance: RuntimeInstance): Promise<void> {
     return this.safe(async () => { const service = await this.service(instance); if (service) await this.graceful(service.container); });
   }
+  async archive(instance: RuntimeInstance): Promise<void> {
+    return this.safe(async () => {
+      // Never while the service or a login runs. Only the owned service container goes: the profile and
+      // native HOME volumes (logins, sessions) stay, and start recreates the container from them.
+      await this.idle(instance);
+      const service = await this.service(instance);
+      if (service) await service.container.remove();
+    });
+  }
   private async output(stream: NodeJS.ReadableStream, tty = false): Promise<string> {
     const sink = new PassThrough(); sink.setEncoding('utf8'); let output = ''; let overflow = false;
     sink.on('data', chunk => { if (output.length + chunk.length > 1024 * 1024) overflow = true; else output += chunk.toString(); });

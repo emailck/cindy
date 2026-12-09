@@ -15,7 +15,9 @@ export interface Instance {
   proxyUrl?: string;
   proxyAuthConfigured?: boolean;
   createdAt: string;
-  state: "stopped" | "running" | "busy" | "error" | "missing";
+  state: "stopped" | "running" | "busy" | "error" | "missing" | "archived";
+  /** When the instance was archived; only with state "archived". */
+  archivedAt?: string;
   error?: string;
   accounts?: {
     cindy: AccountIdentity | null;

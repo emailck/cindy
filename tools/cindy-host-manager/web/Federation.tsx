@@ -824,7 +824,9 @@ export function Federation({
                     list.filter((item) =>
                       state === "failed"
                         ? failedState(item.state)
-                        : item.state === state,
+                        : state === "stopped"
+                          ? item.state === "stopped" || item.state === "archived"
+                          : item.state === state,
                     ).length;
                   const total = list.length || 1;
                   return (

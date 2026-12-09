@@ -38,6 +38,7 @@ class Runtime implements DockerRuntime {
     async inspect(i: RuntimeInstance): Promise<RuntimeInspection> { return { state: this.states.get(i.id) ?? 'missing' }; }
     async start(i: RuntimeInstance) { this.states.set(i.id, 'running'); }
     async stop(i: RuntimeInstance) { this.states.set(i.id, 'stopped'); }
+    async archive(i: RuntimeInstance) { this.states.delete(i.id); }
     async check(i: RuntimeInstance) { return this.inspect(i); }
     async share() { return {}; }
     async probe() { return { ok: true, durationMs: 1, checkedAt: '2026-01-01T00:00:00.000Z' }; }

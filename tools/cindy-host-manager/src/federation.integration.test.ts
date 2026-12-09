@@ -25,7 +25,7 @@ class Login implements RuntimeLogin {
 }
 class Runtime implements DockerRuntime {
     starts = 0; login = new Login(); fail = false;
-    async create() {} async stop() {} async check() { return { state: 'stopped' as const }; }
+    async create() {} async stop() {} async archive() {} async check() { return { state: 'stopped' as const }; }
     async inspect() { return { state: 'stopped' as const }; }
     async start() { this.starts++; if (this.fail) throw Object.assign(new Error('synthetic-secret-runtime-output'), { code: 'STOP_TIMEOUT' }); }
     async share() { return {}; }

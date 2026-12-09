@@ -27,7 +27,9 @@ export interface InstanceView extends InstanceRecord {
     networkName?: string;
     proxyUrl?: string;
     proxyAuthConfigured?: boolean;
-    state: RuntimeInspection['state'] | 'busy' | 'error';
+    /** 'archived': the container was removed on purpose; data volumes remain and start restores it. */
+    state: RuntimeInspection['state'] | 'busy' | 'error' | 'archived';
+    archivedAt?: string;
     error?: string;
     authentication?: RuntimeInspection['authentication'];
     accounts?: RuntimeInspection['accounts'];
@@ -42,6 +44,9 @@ interface AccountSummary {
     checkedAt: string;
 }
 const ACCOUNT_KEY = (id: string) => `account-summary:${id}`;
+/** Set when an operator archives a stopped instance; cleared by the next successful start. */
+const ARCHIVED_KEY = (id: string) => `instance-archived:${id}`;
+const ARCHIVED = () => new ApiError(409, 'INSTANCE_ARCHIVED', 'This instance is archived. Start it to restore the container first.');
 /** Background re-check after 3–5 hours (random per instance) so nodes and instances never align. */
 const accountRecheckDelay = () => 3 * 3_600_000 + Math.random() * 2 * 3_600_000;
 /** First background check after a restart: spread over 1–30 minutes. */
@@ -179,8 +184,9 @@ export class ManagerService {
             const status = await this.runtime.inspect(instance);
             const error = this.errors.get(id);
             const saved = this.accountSummary(id);
+            const archivedAt = status.state === 'missing' ? this.store.get(ARCHIVED_KEY(id)) : undefined;
             return { ...instance, ...(saved ? { authentication: saved.authentication, accounts: saved.accounts, accountsCheckedAt: saved.checkedAt } : {}),
-                ...status, ...(error ? { error } : {}) };
+                ...status, ...(archivedAt ? { state: 'archived' as const, archivedAt } : {}), ...(error ? { error } : {}) };
         }
         catch {
             return { ...instance, state: 'error', error: 'Runtime inspection failed. Check the host configuration.' };
@@ -225,13 +231,15 @@ export class ManagerService {
     }
     async action(id: string, body: unknown) {
         const data = object(body, ['action']);
-        if (!['start', 'stop', 'restart', 'check', 'hello', 'usage'].includes(String(data.action)))
+        if (!['start', 'stop', 'restart', 'check', 'hello', 'usage', 'archive'].includes(String(data.action)))
             throw new ApiError(400, 'INVALID_BODY', 'Invalid action.');
         if (data.action === 'hello' || data.action === 'usage') {
             const kind = data.action;
             const result = await this.locked(id, async (instance) => {
-                if ((await this.runtime.inspect(instance)).state === 'missing')
+                if ((await this.runtime.inspect(instance)).state === 'missing') {
+                    if (this.store.get(ARCHIVED_KEY(id))) throw ARCHIVED();
                     throw new ApiError(409, 'INSTANCE_MISSING', 'Instance container is missing. Start it to recreate the container.');
+                }
                 return this.runtime.probe(this.target(instance), kind, this.proxy(instance));
             });
             const view = await this.view(id);
@@ -242,11 +250,20 @@ export class ManagerService {
             if (data.action === 'stop' || data.action === 'restart')
                 await this.runtime.stop(instance);
             if (data.action === 'start' || data.action === 'restart') {
+                // An archived instance is restored here: create reuses its volumes and recreates only the container.
                 if ((await this.runtime.inspect(instance)).state === 'missing')
                     await this.runtime.create(this.target(instance), this.proxy(instance));
                 await this.runtime.start(this.target(instance), this.proxy(instance));
+                this.store.delete(ARCHIVED_KEY(id));
             }
-            if (data.action === 'check')
+            if (data.action === 'archive') {
+                if ((await this.runtime.inspect(instance)).state === 'running')
+                    throw new ApiError(409, 'ARCHIVE_STOP_REQUIRED', 'Stop the instance before archiving it.');
+                await this.runtime.archive(this.target(instance));
+                this.store.set(ARCHIVED_KEY(id), new Date().toISOString());
+            }
+            // An archived instance has no container to read (the UI checks on every selection); its saved summary stays.
+            if (data.action === 'check' && !(this.store.get(ARCHIVED_KEY(id)) && (await this.runtime.inspect(instance)).state === 'missing'))
                 check = await this.runtime.check(this.target(instance), this.proxy(instance));
         });
         if (check?.authentication) this.saveAccountSummary(id, check);
@@ -452,6 +469,8 @@ export class ManagerService {
         const instance = this.record(id);
         if (this.busy.has(id))
             throw new ApiError(409, 'INSTANCE_BUSY', 'An operation is already in progress.');
+        // Before the summary is cleared below: an archived instance keeps its saved login summary.
+        if (this.store.get(ARCHIVED_KEY(id)) && (await this.runtime.inspect(instance)).state === 'missing') throw ARCHIVED();
         this.busy.add(id);
         this.bump(id);
         // The account may change; the next check saves a fresh summary.

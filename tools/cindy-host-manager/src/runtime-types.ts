@@ -54,6 +54,8 @@ export interface DockerRuntime {
   inspect(instance: RuntimeInstance): Promise<RuntimeInspection>;
   start(instance: RuntimeInstance, proxy?: RuntimeProxy | null): Promise<void>;
   stop(instance: RuntimeInstance): Promise<void>;
+  /** Removes the stopped service container so it pins no image; both volumes stay and start recreates it. */
+  archive(instance: RuntimeInstance): Promise<void>;
   check(instance: RuntimeInstance, proxy?: RuntimeProxy | null): Promise<RuntimeInspection>;
   /** Runs the native CLI inside the instance: a "hi" test, or a subscription/quota read. */
   probe(instance: RuntimeInstance, kind: ProbeKind, proxy?: RuntimeProxy | null): Promise<ProviderTest | ProviderUsage>;

@@ -98,6 +98,16 @@ running instances rely on their current host and may need a controlled restart
 after upgrading the CLI image. Native Codex identity uses its local account-session
 query without refreshing remote workspace metadata or running a model.
 
+**Archive.** A stopped instance's container still references the image it was created
+from, so that image cannot be removed after an update. **Archive** (enabled only while
+stopped) removes just that service container; both volumes, with the Cindy login, the
+native CLI login and all sessions, stay. The instance then shows **Archived** and runs
+nothing: opening it keeps the saved login summary without checking it, and the account
+test, quota and login actions ask you to start it first. **Start** restores it: the
+container is recreated from the current image on the kept volumes, as on every start.
+Archiving does not delete any image; remove unused images yourself once no container,
+including stopped ones, still uses them.
+
 The manager supports English and Simplified Chinese. It follows the system's
 initial Light/Dark preference and offers an explicit appearance selector. It does
 not claim the Desktop client's full locale coverage.

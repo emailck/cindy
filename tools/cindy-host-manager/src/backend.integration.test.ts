@@ -41,6 +41,8 @@ class FakeRuntime implements DockerRuntime {
     async inspect(instance: RuntimeInstance): Promise<RuntimeInspection> { return { state: this.states.get(instance.id) ?? 'missing' }; }
     async start(instance: RuntimeInstance, proxy?: RuntimeProxy | null) { this.states.set(instance.id, 'running'); this.proxies.push(proxy); this.targets.push(instance); }
     async stop(instance: RuntimeInstance) {if(this.failStop){this.failStop=false;throw Object.assign(new Error('raw error'),{code:'STOP_TIMEOUT'});} this.states.set(instance.id, 'stopped'); }
+    archived: string[] = [];
+    async archive(instance: RuntimeInstance) { this.archived.push(instance.id); this.states.delete(instance.id); }
     checks = 0;
     checkGate?: Promise<void>;
     accounts?: RuntimeInspection['accounts'];
@@ -357,6 +359,26 @@ describe('host manager production HTTP and login security', () => {
         expect(f.store.list()).toHaveLength(1);
         expect((await f.call('POST', `/api/instances/${id}/login`, { target: 'provider' }, h)).body.error.code).toBe('STOP_REQUIRED');
         expect((await f.call('POST', `/api/instances/${id}/actions`, { action: 'shell', command: 'whoami' }, h)).status).toBe(400);
+    });
+    // Archive via the production action: requires stop, shows "archived" with the saved login summary,
+    // never runs native commands on the removed container, and start restores it and clears the mark.
+    it('archives a stopped instance, keeps its saved summary and restores it on start',async()=>{
+        const f=await fixture(),h=await f.signIn(),id=await f.create(h);
+        const act=(action:string)=>f.call('POST',`/api/instances/${id}/actions`,{action},h);
+        await act('start');
+        expect((await act('archive')).body.error.code).toBe('ARCHIVE_STOP_REQUIRED');
+        await act('stop');await act('check');
+        const archived=(await act('archive')).body.instance;
+        expect(archived.state).toBe('archived');expect(archived.archivedAt).toBeDefined();expect(archived.authentication).toBeDefined();
+        expect(f.runtime.archived).toEqual([id]);
+        const checks=f.runtime.checks;
+        expect((await act('check')).body.instance.state).toBe('archived');expect(f.runtime.checks).toBe(checks);
+        expect((await act('hello')).body.error.code).toBe('INSTANCE_ARCHIVED');
+        expect((await f.call('POST',`/api/instances/${id}/login`,{target:'provider'},h)).body.error.code).toBe('INSTANCE_ARCHIVED');
+        expect((await f.call('GET',`/api/instances/${id}`,undefined,h)).body.instance.authentication).toBeDefined();
+        expect((await act('start')).body.instance.state).toBe('running');
+        await act('stop');
+        expect((await f.call('GET',`/api/instances/${id}`,undefined,h)).body.instance.state).toBe('stopped');
     });
     it('preserves running state after a failed stop so the operator can retry',async()=>{
         const f=await fixture(),h=await f.signIn(),id=await f.create(h);

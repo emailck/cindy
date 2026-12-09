@@ -116,6 +116,22 @@ describe('managed Docker runtime', () => {
     expect(docker.volumes.size).toBe(4);
     expect(docker.killed).toEqual(['SIGTERM']);
   });
+  // Archive contract: only the stopped service container goes (so it pins no image); both volumes with the
+  // logins and sessions stay, and create+start rebuilds it. Minimal failure: archiving a running service.
+  it('archives only the stopped service container and restores it from the kept volumes', async () => {
+    const { docker, runtime } = fixture();
+    await runtime.create(instance); await runtime.start(instance);
+    await expect(runtime.archive(instance)).rejects.toMatchObject({code:'INSTANCE_RUNNING'});
+    await runtime.stop(instance);
+    const volumes = [...docker.volumes.keys()];
+    await runtime.archive(instance);
+    expect(await runtime.inspect(instance)).toEqual({ state: 'missing' });
+    expect(volumes).toHaveLength(2);
+    expect([...docker.volumes.keys()]).toEqual(volumes);
+    await runtime.create(instance); await runtime.start(instance);
+    expect((await runtime.inspect(instance)).state).toBe('running');
+    expect([...docker.volumes.keys()]).toEqual(volumes);
+  });
   it('refuses foreign resource labels and sanitizes arbitrary daemon errors', async () => {
     const { docker, runtime } = fixture(); await runtime.create(instance);
     docker.containers.values().next().value!.options.Labels = {};
