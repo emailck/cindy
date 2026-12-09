@@ -5,11 +5,12 @@
 #   release.sh deploy TAG SSH_HOST...
 #   release.sh rollback SSH_HOST...
 #
-# build   Each builder fetches commit REF (default HEAD) straight from GitHub, so this machine uploads
-#         no sources, uncommitted edits never ship and every builder sees identical sources. The commit
-#         must already be pushed to origin. amd64 builds on --amd64-host (this machine when omitted),
-#         arm64 on --arm-host (native, no emulation); both run in parallel. Each arch is pushed as
-#         TAG-<arch>, then merged into one multi-arch TAG.
+# build   Builds commit REF (default HEAD); uncommitted edits never ship and every builder sees identical
+#         sources. This machine builds from its own checkout (`git archive`, no network); remote builders
+#         fetch the commit straight from GitHub, so nothing is uploaded over SSH and the commit must
+#         already be pushed to origin. amd64 builds on --amd64-host (this machine when omitted), arm64 on
+#         --arm-host (native, no emulation); both run in parallel. Each arch is pushed as TAG-<arch>,
+#         then merged into one multi-arch TAG.
 #         Layer timestamps are normalized (SOURCE_DATE_EPOCH=0 + rewrite-timestamp) so an unchanged
 #         layer keeps its digest even after a cache loss; a normal code change ships only the ~7 MB
 #         bundle layer.
@@ -24,8 +25,8 @@
 #                             Keep it private: the image bundles the Claude Code binary.
 #   CINDY_HOST_AMD64_BUILDER  SSH host for amd64 builds when --amd64-host is omitted.
 #   CINDY_HOST_ARM_BUILDER    SSH host for arm64 builds when --arm-host is omitted.
-#   CINDY_HOST_SOURCE_URL     git URL the builders fetch; default https://github.com/<origin owner>/<repo>.git.
-#                             Builders fetch anonymously, so the repository must be readable without a token.
+#   CINDY_HOST_SOURCE_URL     git URL remote builders fetch; default https://github.com/<origin owner>/<repo>.git.
+#                             They fetch anonymously, so the repository must be readable without a token.
 # Credentials: run `docker login ghcr.io` yourself on each machine beforehand (write token on the
 # builders, read-only token on servers). This script never reads, passes or stores a token.
 set -euo pipefail
@@ -60,13 +61,14 @@ build_args() { # $1 short revision, $2 platform, $3 image name, $4 build context
     --output "type=image,name=$3,push=true,rewrite-timestamp=true,unpack=false" "$4"
 }
 
-build_on() { # $1 arch, $2 SSH host (empty = this machine), $3 short revision, $4 build context
+build_on() { # $1 arch, $2 SSH host (empty = this machine), $3 short revision, $4 commit, $5 remote git URL
   local args
-  mapfile -t args < <(build_args "$3" "linux/$1" "$REPO:$3-$1" "$4")
   if [ -n "$2" ]; then
+    mapfile -t args < <(build_args "$3" "linux/$1" "$REPO:$3-$1" "$5#$4")
     ssh "$2" "$(printf '%q ' docker "${args[@]}")"
   else
-    docker "${args[@]}"
+    mapfile -t args < <(build_args "$3" "linux/$1" "$REPO:$3-$1" -)
+    git archive --format=tar "$4" | docker "${args[@]}"
   fi 2>&1 | sed -u "s/^/[$1] /"
   return "${PIPESTATUS[0]}"
 }
@@ -91,20 +93,23 @@ cmd_build() {
   if [ "$ref" = HEAD ] && [ -n "$(git status --porcelain -- packages apps/cindy-host scripts tools config dependency-patches package.json pnpm-lock.yaml pnpm-workspace.yaml)" ]; then
     printf 'note: uncommitted changes exist; building committed %s only.\n' "$short" >&2
   fi
-  # Builders can only fetch what GitHub has; fail here instead of in the middle of a remote build.
-  git fetch --quiet origin || die "git fetch origin failed"
-  [ -n "$(git branch -r --contains "$sha" 2>/dev/null | grep -E '^ *origin/')" ] \
-    || die "$short is not on origin yet; push it first (builders fetch from GitHub)"
-  source="${CINDY_HOST_SOURCE_URL:-$(default_source_url)}#$sha"
+  # Remote builders can only fetch what GitHub has; fail here instead of in the middle of a remote build.
+  source=""
+  if [ "$arch" != amd64 ] || [ -n "$amd64_host" ]; then
+    source="${CINDY_HOST_SOURCE_URL:-$(default_source_url)}"
+    git fetch --quiet origin || die "git fetch origin failed"
+    [ -n "$(git branch -r --contains "$sha" 2>/dev/null | grep -E '^ *origin/')" ] \
+      || die "$short is not on origin yet; push it first (remote builders fetch from GitHub)"
+  fi
 
   local pids=() arches=() i failed=0
   if [ "$arch" != arm64 ]; then
-    log "amd64: building $REPO:$short-amd64 on ${amd64_host:-this machine} from $source"
-    build_on amd64 "$amd64_host" "$short" "$source" & pids+=($!); arches+=(amd64)
+    log "amd64: building $REPO:$short-amd64 on ${amd64_host:-this machine (local checkout)}"
+    build_on amd64 "$amd64_host" "$short" "$sha" "$source" & pids+=($!); arches+=(amd64)
   fi
   if [ "$arch" != amd64 ]; then
-    log "arm64: building $REPO:$short-arm64 on $arm_host from $source"
-    build_on arm64 "$arm_host" "$short" "$source" & pids+=($!); arches+=(arm64)
+    log "arm64: building $REPO:$short-arm64 on $arm_host from $source#$short"
+    build_on arm64 "$arm_host" "$short" "$sha" "$source" & pids+=($!); arches+=(arm64)
   fi
   for i in "${!pids[@]}"; do
     wait "${pids[$i]}" || { printf 'error: %s build failed\n' "${arches[$i]}" >&2; failed=1; }

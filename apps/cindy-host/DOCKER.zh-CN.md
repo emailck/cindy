@@ -149,12 +149,12 @@ Device Link 继续使用既有网络路径；这不是强制出口隔离。代�
 多台服务器（含 x64 与 ARM64）时，不在每台服务器上各自构建，改为构建一次、经私有镜像
 仓库分发：`apps/cindy-host/scripts/release.sh`。
 
-- **构建**：`release.sh build --amd64-host <x64 构建机> --arm-host <ARM 构建机>`。两台构建机
-  各自直接从 GitHub 拉取该 commit 并行构建（arm64 原生构建，不用模拟），本机不上传源码；
-  只构建已提交且**已推送到 origin** 的版本，未推送时脚本直接报错，未提交改动不会进镜像。
-  省略 `--amd64-host` 时 amd64 在本机构建（同样从 GitHub 拉取）。构建机匿名拉取，仓库须无需
-  token 即可读取；其它来源用 `CINDY_HOST_SOURCE_URL` 指定。分别推送 `<commit>-amd64` /
-  `<commit>-arm64`，再合并为同一个多架构标签 `<commit>`。
+- **构建**：`release.sh build --arm-host <ARM 构建机> [--amd64-host <x64 构建机>]`。只构建已提交的
+  版本，未提交改动不会进镜像。本机构建直接用本地代码（`git archive`，不走网络）；远程构建机
+  直接从 GitHub 拉取该 commit，不经 SSH 上传源码，因此该 commit 须**已推送到 origin**，否则脚本
+  直接报错。省略 `--amd64-host` 时 amd64 在本机构建；arm64 在 ARM 构建机上原生构建，两架构并行。
+  构建机匿名拉取，仓库须无需 token 即可读取；其它来源用 `CINDY_HOST_SOURCE_URL` 指定。分别推送
+  `<commit>-amd64` / `<commit>-arm64`，再合并为同一个多架构标签 `<commit>`。
 - **分层更新**：层按变化频率排列，基础镜像固定 digest，层内时间戳统一归零
   （`SOURCE_DATE_EPOCH=0` + `rewrite-timestamp`），即使构建缓存丢失，未变化的层摘要也不变。
   普通代码改动只产生约 7 MB 的 dist 层，服务器拉取时只下载缺少的层。
