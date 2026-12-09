@@ -2878,7 +2878,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
 
   async function poll(
     controller: string,
-    wanted: ReadonlyArray<{ runId: string; cursor: number; hold?: true }>,
+    wanted: Extract<RemoteAgentRequest, { op: 'poll' }>['runs'],
     waitMs: number,
     signal?: AbortSignal,
     /** 控制端按回程速度要的上限（协议里已限在 POLL_MIN–POLL_MAX）；旧控制端不带，按 POLL_MAX。 */
@@ -2886,13 +2886,16 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
   ): Promise<RemoteAgentPollResult> {
     const touch = (updateHold: boolean) => {
       const t = now();
-      for (const { runId, hold } of wanted) {
+      for (const { runId, hold, walkApproval } of wanted) {
         const run = runs.get(key(controller, runId));
         if (!run || !delegatedRunAllowed(run)) continue;
         run.lastReadAt = t;
         // Only apply the snapshot when this request arrives; an older long poll returning later must
         // not clear a newer hold received with a process startup reply.
         if (!updateHold) continue;
+        if (walkApproval && run.kind === 'codex' && !run.closing && !run.relay) {
+          run.tunnel?.walkApproval?.(walkApproval);
+        }
         // 控制端那边还有这个任务的工作在进行：按有活动算，不按闲置收回。
         if (hold) run.activeAt = run.heldAt = t;
         else run.heldAt = undefined;

@@ -6,6 +6,7 @@
  * 上的线程启动是否仍在推进(有往来就顺延关键 RPC 的上限)，超时时说明停在哪一步(#5764)。
  * 只记方法名、计数与耗时，不记路径与内容。
  */
+import type { RemoteAgentWalkApproval } from '@cindy/device-link';
 import type { DeviceHostedLinkActivity } from '@cindy/maker-core';
 
 /** 不超过这个长度的消息完整解析出 id / method；更长的(整段文件内容)只看开头。 */
@@ -54,6 +55,7 @@ export function rpcEnvelope(data: string): RpcEnvelope | null {
 /** 一个任务隧道上的往来计数。 */
 export class TunnelLinkActivity {
   private lastActivityAt: number | null = null;
+  private lastWalkApprovalAt?: number;
   private execRequests = 0;
   private execResponses = 0;
   private execMaxInFlight = 0;
@@ -119,12 +121,19 @@ export class TunnelLinkActivity {
     this.httpInFlight = Math.max(0, this.httpInFlight - 1);
   }
 
+  walkApproval({ connId, requestId }: RemoteAgentWalkApproval): void {
+    if (this.pending.get(`${connId}\0${JSON.stringify(requestId)}`)?.method === 'fs/walk') {
+      this.lastWalkApprovalAt = this.now();
+    }
+  }
+
   snapshot(): DeviceHostedLinkActivity {
     const now = this.now();
     const oldest = this.pending.values().next().value as { method: string; sentAt: number } | undefined;
     const roundTripTotal = this.roundTrips.reduce((sum, value) => sum + value, 0);
     return {
       lastActivityAt: this.lastActivityAt,
+      ...(this.lastWalkApprovalAt !== undefined ? { lastWalkApprovalAt: this.lastWalkApprovalAt } : {}),
       execRequests: this.execRequests,
       execResponses: this.execResponses,
       execMaxInFlight: this.execMaxInFlight,

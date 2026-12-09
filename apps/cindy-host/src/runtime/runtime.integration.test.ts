@@ -1,7 +1,9 @@
 import { SHARE_INSIGHTS_CHANNEL } from '../share-quota';
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import net from 'node:net';
 import { createServer } from 'node:http';
+import WebSocket from 'ws';
 import { createCodexShareBridge } from './codex-share';
 import * as shareControl from '../share-control';
 import { runShareControl, startShareControl } from '../share-control';
@@ -55,10 +57,10 @@ class Socket implements WsLike {
   }
   request(kind: Envelope['kind'], id: string, payload: unknown, src = 'desktop') { this.push({ v: PROTOCOL_VERSION, kind, id, src, payload }); }
   result(id: string) { return this.sent.findLast(frame => frame.kind === 'invoke-result' && frame.id === id)?.payload; }
-  async remote(request: unknown): Promise<unknown> {
+  async remote(request: unknown, src = 'desktop'): Promise<unknown> {
     const id = randomUUID();
     const result = new Promise<unknown>(resolve => { this.waiting.set(id, resolve); });
-    this.request('invoke', id, { channel: REMOTE_AGENT_CHANNEL, args: [request] });
+    this.request('invoke', id, { channel: REMOTE_AGENT_CHANNEL, args: [request] }, src);
     const response = await result as { ok: boolean; result?: unknown; error?: unknown };
     if (!response.ok) throw new Error(JSON.stringify(response.error));
     return response.result;
@@ -1043,12 +1045,13 @@ describe('Node provider host', () => {
     const streamEnded = new Promise<void>(resolve => { finishStream = resolve; });
     let toolResult!: Promise<string>;
     let desktopFile!: string;
+    let hosted!: NonNullable<StartSessionOptions['deviceHosted']>;
     const permissions: unknown[] = [];
     const close = vi.fn(async () => { finishStream(); });
     const h = await harness(async options => {
       expect(options.deviceHosted).toBeDefined();
       permissions.push(options.permissionMode);
-      const hosted = options.deviceHosted!;
+      hosted = options.deviceHosted!;
       return {
         id: 'native-session', agentKind: kind, model: options.model,
         async send() {
@@ -1068,6 +1071,7 @@ describe('Node provider host', () => {
       await mkdir(desktopWorkspace, { recursive: true });
       desktopFile = path.join(desktopWorkspace, 'evidence.txt');
       await writeFile(desktopFile, 'desktop-owned contents');
+      if (kind === 'codex') vi.useFakeTimers({ toFake: ['Date'] });
       h.open(); const socket = h.sockets[0]; let runId = randomUUID(); let cursor = 0;
       const poll = async () => {
         const result = await socket.remote({ op: 'poll', runs: [{ runId, cursor }], waitMs: 50 }) as RemoteAgentPollResult;
@@ -1086,6 +1090,56 @@ describe('Node provider host', () => {
       for (let attempt = 0; attempt < 40 && !started; attempt++) started = (await poll()).some(item => item.t === 'started');
       expect(started).toBe(true);
       expect(permissions).toEqual(['bypassPermissions']);
+      if (kind === 'codex') {
+        // #15392, integration: the fake native engine sends a walk over the real
+        // tunnel; a desktop poll must renew only that run's exact pending request.
+        // The HTTP roundtrip below doesn't exercise WS request/response correlation.
+        const ws = new WebSocket(`${hosted.tunnelUrl.replace('http:', 'ws:')}/ws/exec-server`,
+          { headers: { authorization: `Bearer ${hosted.tunnelToken}` } });
+        try {
+          await once(ws, 'open');
+          ws.send(JSON.stringify({ id: 1, method: 'fs/walk', params: { path: '/desktop/project' } }));
+          ws.send(JSON.stringify({ id: 2, method: 'fs/readFile', params: { path: '/desktop/project/file' } }));
+          let connId: string | undefined;
+          for (let attempt = 0; attempt < 40 && connId === undefined; attempt++) {
+            for (const item of await poll()) {
+              if (item.t === 'ws' && item.kind === 'message' && JSON.parse(item.data!).id === 2) connId = item.connId;
+            }
+          }
+          if (!connId) throw new Error('Expected exec-server walk and read in the poll stream');
+          const approval = (connection: string, requestId: number | string, target = runId, src = 'desktop') =>
+            socket.remote({ op: 'poll', runs: [{ runId: target, cursor, walkApproval: { connId: connection, requestId } }], waitMs: 0 }, src);
+          const activity = () => hosted.linkActivity?.();
+          for (const [connection, id, target] of [
+            ['other-connection', 1, runId],
+            [connId, '1', runId],
+            [connId, 2, runId],
+            [connId, 1, randomUUID()],
+          ] as const) {
+            await approval(connection, id, target);
+            expect(activity()).not.toHaveProperty('lastWalkApprovalAt');
+          }
+          const neighbor = 'other-desktop';
+          socket.request('link-open', 'other-link', { controllerName: neighbor, protocolVersion: PROTOCOL_VERSION, appVersion: '1.0.0' }, neighbor);
+          expect(await approval(connId, 1, runId, neighbor)).toMatchObject({ runs: [{ runId, missing: true }] });
+          expect(activity()).not.toHaveProperty('lastWalkApprovalAt');
+
+          await approval(connId, 1);
+          const renewedAt = Date.now();
+          expect(activity()).toHaveProperty('lastWalkApprovalAt', renewedAt);
+
+          const answered = once(ws, 'message');
+          await socket.remote({ op: 'push', runId, seq: 1, frames: [
+            { connId, kind: 'message', data: JSON.stringify({ id: 1, result: [] }) },
+          ] });
+          await answered;
+          vi.setSystemTime(renewedAt + 1_000);
+          await approval(connId, 1);
+          expect(activity()).toHaveProperty('lastWalkApprovalAt', renewedAt);
+        } finally {
+          ws.terminate();
+        }
+      }
       await socket.remote({ op: 'call', runId, callId: randomUUID(), method: 'send', payload: { json: [{ content: 'Read evidence' }] } });
       let request: Extract<RemoteAgentStreamItem, { t: 'request' }> | undefined;
       for (let attempt = 0; attempt < 40 && !request; attempt++) request = (await poll()).find((item): item is Extract<RemoteAgentStreamItem, { t: 'request' }> => item.t === 'request');

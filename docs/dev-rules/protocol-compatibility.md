@@ -2063,6 +2063,13 @@ handler 无 sender 依赖；不加入共享任务访客白名单，不进入自�
 
 ## 远程 Agent：Agent 在另一台电脑运行
 
+Codex 控制端可在既有 `poll.runs[]` 中附带 `walkApproval: { connId, requestId }`，表示本机
+正在等待用户确认一次 `fs/walk`。`connId` 沿用隧道连接编号格式；`requestId` 为安全整数或最多
+128 字符的字符串。直连宿主只接受已授权的同一 run、同一连接和仍未答复的 walk，按宿主收到
+轮询的时间给当前 `turn/start` 续期 30 秒，可跨过普通进展的 5 分钟上限。答复、断开或不再
+报告后不会再续期；该字段不授予文件读取权限。旧控制端不发，旧宿主忽略，混用时沿用原超时。
+官方和自建 Device Link 中转原样转发既有 invoke payload，无需改中转协议或新增能力位。
+
 CLI 宿主正常退出时，经现有路由尽力向仍获授权的已接纳对端发送 `link-close`（`reason: 'shutdown'`），账号失效、关闭远程访问、分享撤权或握手失败不发送该通知。
 
 Claude Stop 可在现有 `done` 或非终态 `status` 的 `data` 中附带可选

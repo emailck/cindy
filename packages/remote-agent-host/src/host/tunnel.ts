@@ -9,6 +9,7 @@ import { randomBytes, timingSafeEqual } from 'node:crypto';
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
 import type { AddressInfo, Socket } from 'node:net';
 
+import type { RemoteAgentWalkApproval } from '@cindy/device-link';
 import type { DeviceHostedLinkActivity } from '@cindy/maker-core';
 import { WebSocketServer, type WebSocket } from 'ws';
 
@@ -64,6 +65,7 @@ export interface RunTunnel {
   closeWs(connId: string): void;
   /** 这条隧道上的往来记录(见 linkActivity.ts)。 */
   linkActivity(): DeviceHostedLinkActivity;
+  walkApproval?(approval: RemoteAgentWalkApproval): void;
   close(): Promise<void>;
 }
 
@@ -305,6 +307,7 @@ export async function createRunTunnel(handlers: TunnelHandlers): Promise<RunTunn
       ws.close();
     },
     linkActivity: () => activity.snapshot(),
+    walkApproval: approval => activity.walkApproval(approval),
     async close() {
       if (closed) return;
       closed = true;

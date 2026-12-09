@@ -1859,6 +1859,8 @@ export interface DeviceHostedLinkActivity {
    * 执行环境主动推的通知(后台命令输出等)不算。还没有往来时为 null。
    */
   lastActivityAt: number | null;
+  /** Time of the latest approval renewal matched to a pending walk on this tunnel. */
+  lastWalkApprovalAt?: number;
   /** Agent 发给执行环境(Codex exec-server)的请求数，与其中已收到回复的数量。 */
   execRequests: number;
   execResponses: number;

@@ -464,6 +464,34 @@ describe('AppServerClient request timeout', () => {
       }
     });
 
+    // #15392, unit: real app-server RPC deadlines previously only recognized transport
+    // activity. One fresh prompt at the cap extends it; an expired prompt cannot.
+    it.each([true, false])('extends the turn cap only with a fresh walk approval (fresh: %s)', async fresh => {
+      vi.useFakeTimers();
+      try {
+        const { transport, client, lastId } = started();
+        let approvalAt: number | undefined;
+        const progress = {
+          lastProgressAt: () => Date.now(),
+          lastApprovalAt: () => approvalAt,
+          idleMs: 30,
+          maxMs: 200,
+        };
+        const outcome = client.request('turn/start', {}, { timeoutMs: 50, extendWhileProgress: progress })
+          .catch((error: Error) => error.message);
+        const approvalDelay = fresh ? 190 : 170;
+        await vi.advanceTimersByTimeAsync(approvalDelay);
+        approvalAt = Date.now();
+        await vi.advanceTimersByTimeAsync(210 - approvalDelay);
+        if (fresh) transport.emitLine({ id: lastId(), result: { turn: { id: 'approved' } } });
+        expect(await outcome).toEqual(fresh
+          ? { turn: { id: 'approved' } }
+          : 'codex app-server turn/start timed out after 200ms');
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
     it('keeps the base timeout when there is no recent traffic, and stops at maxMs even if traffic continues', async () => {
       vi.useFakeTimers();
       try {

@@ -318,6 +318,31 @@ describe('remote agent channel', () => {
     for (const value of bad) expect(() => parseRemoteAgentRequest(value)).toThrow('REMOTE_AGENT_INVALID');
   });
 
+  // #15392, unit: real poll parsing must preserve approval by run and reject malformed IDs.
+  // Existing poll tests cover hold and maxBytes but don't send a directory approval.
+  it('preserves valid walk approvals alongside the existing poll fields', () => {
+    const runs = [
+      { runId, cursor: 0, hold: true, walkApproval: { connId: 'c_1-2', requestId: Number.MAX_SAFE_INTEGER } },
+      { runId: otherId, cursor: 7, walkApproval: { connId: 'c2', requestId: 'w'.repeat(128) } },
+    ];
+    const poll = { op: 'poll', runs, waitMs: 0, maxBytes: 128 * 1024 };
+    expect(parseRemoteAgentRequest(poll)).toEqual(poll);
+  });
+
+  it('rejects malformed walk approvals at the poll boundary', () => {
+    for (const walkApproval of [
+      null,
+      { connId: 'bad id!', requestId: 1 },
+      { connId: 'c1' },
+      { connId: 'c1', requestId: Number.MAX_SAFE_INTEGER + 1 },
+      { connId: 'c1', requestId: 1.5 },
+      { connId: 'c1', requestId: 'w'.repeat(129) },
+    ]) {
+      expect(() => parseRemoteAgentRequest({ op: 'poll', runs: [{ runId, cursor: 0, walkApproval }] }))
+        .toThrow('REMOTE_AGENT_INVALID');
+    }
+  });
+
   it('retries only cursor polls after a peer reset', () => {
     expect(isRemoteAgentReadInvoke(REMOTE_AGENT_CHANNEL, [{ op: 'poll', runs: [{ runId, cursor: 0 }] }])).toBe(true);
     expect(isPeerResetRetryableInvoke(REMOTE_AGENT_CHANNEL, [{ op: 'poll', runs: [{ runId, cursor: 0 }] }])).toBe(true);

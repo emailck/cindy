@@ -156,6 +156,12 @@ export interface RemoteAgentPushFrame {
 /** 一次 push 里所有帧数据的总长度上限(远低于单条逻辑消息 4MB)。 */
 export const REMOTE_AGENT_MAX_PUSH_CHARS = 3 * 1024 * 1024;
 
+/** A controller-side user prompt for an outstanding exec-server fs/walk. */
+export interface RemoteAgentWalkApproval {
+  connId: string;
+  requestId: number | string;
+}
+
 export type RemoteAgentRequest =
   | { op: 'caps' }
   /** Same-account native history transfer. The host validates commands before accessing storage. */
@@ -195,7 +201,7 @@ export type RemoteAgentRequest =
    * hold：控制端这边还有这个任务的工作在进行、被控端看不到(如 Codex 经执行环境在控制端起的后台进程)，
    * 被控端按有活动处理，不按闲置收回。旧被控端忽略。
    */
-  | { op: 'poll'; runs: Array<{ runId: string; cursor: number; hold?: true }>; waitMs?: number; maxBytes?: number }
+  | { op: 'poll'; runs: Array<{ runId: string; cursor: number; hold?: true; walkApproval?: RemoteAgentWalkApproval }>; waitMs?: number; maxBytes?: number }
   | { op: 'reply'; runId: string; requestId: string; payload: RemoteAgentPayload }
   /** hold: local work has started; protect it with the startup reply before the next poll batch. */
   | { op: 'push'; runId: string; seq: number; frames: RemoteAgentPushFrame[]; hold?: true }
@@ -670,10 +676,19 @@ export function parseRemoteAgentRequest(value: unknown): RemoteAgentRequest {
       if (!Array.isArray(v.runs) || v.runs.length === 0 || v.runs.length > REMOTE_AGENT_MAX_POLL_RUNS) invalid();
       const runs = v.runs.map((item) => {
         const entry = record(item);
+        let walkApproval: RemoteAgentWalkApproval | undefined;
+        if (entry.walkApproval !== undefined) {
+          const { connId, requestId } = record(entry.walkApproval);
+          if (typeof connId !== 'string' || !CONN_ID.test(connId)
+            || !(typeof requestId === 'number' && Number.isSafeInteger(requestId)
+              || typeof requestId === 'string' && requestId.length <= 128)) invalid();
+          walkApproval = { connId, requestId };
+        }
         return {
           runId: id(entry.runId),
           cursor: count(entry.cursor, Number.MAX_SAFE_INTEGER),
           ...(entry.hold === true ? { hold: true as const } : {}),
+          ...(walkApproval ? { walkApproval } : {}),
         };
       });
       if (new Set(runs.map((run) => run.runId)).size !== runs.length) invalid();
