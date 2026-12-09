@@ -330,3 +330,52 @@ B 批沿用本地 `upstream` 提交和稳定版 `v0.1.153` 对照，在 `feature
   `usageSegments` 与累计 `requestUsage`，与正常结束同形，账本按同一累计基线去重。
 - `packages/maker-core` 的计量也被本分支 Desktop 本地任务使用：行为变化只是补上原本漏记的部分。`packages/maker-core/AGENTS.md`
   在 A、C 批共新增三条说明（Codex 关闭重试、Codex 累计对账、Claude 子请求合并），属移植之外的规则文件改动，待用户决定是否保留。
+
+## 第六轮移植（2026-12-10）
+
+上游对照从 `5ff87731c8` 推进到 `upstream/main` `9c23701a66`（2026-12-10）。区间内 1552 个非合并提交，按 CLI 实际调用链
+（`apps/cindy-host`、`apps/cindy-cli` 及其依赖的 `remote-agent-host`、`device-link`、`maker-core`）筛选后，本轮只做三项高优先级。
+实现由本机 Codex CLI（`gpt-6.2-sol`）完成，主 Agent 逐项对照官方 diff 审核、独立复跑验证后签署提交。Codex 沙箱中 `.git`
+只读，因此改动由主 Agent 提交。注意：官方 `d1f5498f47` 删除了全仓普通注释，之后的提交无法直接 cherry-pick，只能手工移植。
+
+| 官方提交 | 本分支提交 | 内容 |
+| --- | --- | --- |
+| `b84cfa1e02`（tool-results 部分） | `f42c321630` | 受邀者的 Claude 读取分享电脑上的工具结果溢出文件时，此前被转到受邀者电脑，必然 ENOENT。现在由分享电脑在本机只读回答：只处理 `/mcp/cindy_exec` 的 `tools/call Read`，路径必须落在本任务影子项目键与**当前**原生会话下（比官方多核对会话），realpath 归属、拒绝链接/junction/硬链接逃逸、`O_NOFOLLOW` 打开后复核描述符，读前、读中、回包前复核授权；Bash 引用溢出路径时只返回改用 Read 的指引，不在分享电脑执行。读取在 `remote-agent-host` 内用纯 Node 实现，不依赖 Desktop `executor/files`。 |
+| 参照 `9bf023e347` 自行适配 | `714eede8ff` | 新版客户端收到 `link-close`（`reason: 'shutdown'`）会静默等待并自动恢复。CLI 宿主正常退出（SIGTERM/SIGINT/正常停止）时向已接纳且仍获授权的对端发送，与官方 Desktop 同用 `closeLink(peer, reason, 'inbound')`；最多等 1 秒刷出 relay socket 缓冲，不等对端确认。账号失效、设备移除、握手失败、运行失败以 `failure` 停止，不发重启通知。 |
+| `52c7ef43e5`、`b133dde435` | `d4bfed3c43` | Codex app-server 跳过非对象 JSON；解析文本与 JSON 结构化 stderr，响应计时行不落日志，已知无害的清理噪声降为 debug，ERROR/WARN 保留级别。 |
+| `3402ec1c2b`、`d0465c5cb8`（maker-core 部分） | `8736c45823` | 识别 Codex 0.167+ `server_overloaded`；当前回合的可重试容量错误把重连看门狗收紧到 30 秒并归类 `upstream-overload`（按回合 ID 与代次限定，迟到完成优先，不重放输入）；精确的 Codex 提前闭流与流内终态失败文案归类 `upstream-stream-interrupted`。 |
+| `4a25108929` | `49b1066d53` | `tools/claude/latest.json` 升到 2.1.337，与官方逐字节一致。默认禁遥测不变，Claude Agent SDK 保持 0.3.292（官方已升 0.3.321，本轮不升依赖、不动 lock）。 |
+| `4a25108929`、`2ed20a01b3` | `f17cefa56a` | `tools/codex`、`tools/codex-package` 升到 0.174.0，与官方逐字节一致；原生自动审阅策略识别 0.174.0，沿用 0.153.4 租户策略（与官方相同）。 |
+
+协议没有新增 op、字段或能力位。`link-close` 与 `shutdown` 原因为已有定义，自建中转原样转发，未做实机互通验证。
+故障范围：tool-results 限单次请求及所属 run；重启通知限当前退出的宿主及其已接纳链路，单个对端失败不影响其它对端；
+Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本分支 Desktop 本地任务，本轮未验证 Desktop。
+
+验证（Windows，Vitest 单 worker；按用户要求只验证 cindy-host、cindy-cli 及其共享包，不跑 Desktop 类型检查和 Desktop 测试）：
+
+- 先红后绿：共享宿主 `guestHost.test.ts`（测 `createRemoteAgentHost`，文件位于 Desktop 目录）tool-results 用例修复前转发得到 404，
+  修复后全文件 47 通过；maker-core `device-hosted-guest.test.ts` 2 红后 11 通过；cindy-host `runtime.integration.test.ts` 重启通知
+  用例修复前不发任何关闭帧，`cli.test.ts` 失败清理未传停止原因，修复后分别 35 通过、22 通过；T3a 新增 12 例先红后绿；
+  `native-auto-review-policy.test.ts` 0.174.0 先红后绿。
+- 主 Agent 独立复跑：maker-core Codex 四个测试文件 1191 通过、1 失败。失败项「recovers frozen-clock samples without changing
+  billing」在暂时撤下本轮改动的 HEAD 上同样失败，断言相同，为既有失败。`native-auto-review-policy` 与 `env-builder` 97 通过。
+- 类型检查：`packages/maker-core`、`packages/remote-agent-host`、`apps/cindy-host` 通过；`pnpm check:dev-docs` 通过。
+- 既有失败未变化：`runtime.integration.test.ts` 2 项（跨账号发现、POSIX 本地分享管理）、`share-quota.test.ts` 2 项、
+  `apps/cindy-cli` `App.test.tsx` 3 项（`TERM=dumb` 时另有终端背景探测 1 项，设 `TERM=xterm-256color` 后通过）。
+- Linux 资产核对（主 Agent 在沙箱外流式下载计算大小与 SHA256，不落盘）：Claude 2.1.337、Codex 0.174.0、Codex package 0.174.0
+  的 linux-x64 与 linux-arm64 共 6 个资产，大小与 SHA256 全部与 manifest 一致（6/6）。Codex 沙箱内网络不通，未能下载。
+  Windows 资产只随 manifest 与官方逐字节一致，未单独下载。
+- 未验证：Linux 上执行新版 Claude/Codex 的 `--version`（本机 WSL 无权限）、Claude 2.1.337 与 SDK 0.3.292 的真实配对、
+  真实 Codex 0.174.0 原生审批、新版 Desktop 与自建中转的实机互通、真实账号。未部署，未操作任何运行实例，未推送。
+
+候选但本轮未做（第一轮筛查结论，动手前需逐条复核）：
+
+- 中高：Claude 计量 `b7e3282bad`、`0a07332f5a`、`b8a3ae81d8`、`83810800ac`（影响受邀者记账，接续第五轮 C 批）；Stop 时插话消费判定
+  `eaae2d9e8a`（接续 B 批 `6972f9d369`）；Codex 远程回合等待目录读取确认 `14eda1caaf`（poll 新增可选 `walkApproval`）。
+- 可考虑：名单瞬态故障宽限（参照 `a8167f3b80`、`9aae46c520` 重写，CLI 目前任何失败只撑 65 秒，官方为 120 秒且硬拒绝立即撤权）；
+  device-link `client.ts` 传输修复 `3ce4d6461d`、`2a2451a9c5`、`527bb8e14a`、`346a89ccc2`、`7999f8ef3c`（后者需 CLI 传
+  `pongTimeoutMs`）；`23e7d0e1d6` 空闲驻留上限与低内存回收；`d22f1e661b` 账本增量写盘；`bffeda4994` 上下文窗口随执行端线路；
+  `29718d762d`、`a95c06512b`、`4cadc7e5a1`、`5a654d2734`、`9a11e26140`（Codex translator 部分）。
+- 不需要：`d248dca58a`（CLI 名单用固定 5 秒 `setInterval`，无饿死问题）；`2916348a61`、`db0bacfe6f`、`89d52f55de`（CLI 不用
+  `eventProjection`）；受邀端可用性与界面类修复；Agent-Net、供应商组、插件引擎/ACP、Orca、共享任务、草稿同步、记忆、语音、
+  远程桌面/终端/WOL、手机端、官方 `apps/host` 阶段 4 迁移。`5be6b2aec1`（1M 默认 400K）与 `9ee9bf8be4`（改提示词）需用户决定。
