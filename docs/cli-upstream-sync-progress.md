@@ -379,3 +379,36 @@ Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本�
 - 不需要：`d248dca58a`（CLI 名单用固定 5 秒 `setInterval`，无饿死问题）；`2916348a61`、`db0bacfe6f`、`89d52f55de`（CLI 不用
   `eventProjection`）；受邀端可用性与界面类修复；Agent-Net、供应商组、插件引擎/ACP、Orca、共享任务、草稿同步、记忆、语音、
   远程桌面/终端/WOL、手机端、官方 `apps/host` 阶段 4 迁移。`5be6b2aec1`（1M 默认 400K）与 `9ee9bf8be4`（改提示词）需用户决定。
+
+## 第七轮移植（2026-12-10）
+
+上游对照仍为 `upstream/main` `9c23701a66`。本轮处理第六轮候选清单里的「中高」三项。做法同第六轮：本机 Codex CLI
+（`gpt-6.2-sol`）实现，主 Agent 对照官方 diff 审核、独立复跑后签署提交；只验证 cindy-host、cindy-cli 及其共享包。
+
+| 官方提交 | 本分支提交 | 内容 |
+| --- | --- | --- |
+| `b7e3282bad`、`0a07332f5a`、`b8a3ae81d8` | `e9c8be263d` | Claude 计量。三者改同一组 translator / usage-tracker 代码，合为一个提交。多请求轮保留主请求上下文；只有能证明是同一主请求时才补齐迟报的缓存；流式最终缓存拆分替换临时提示词估算，只有确认后的提示词计数进入请求计量，同一请求只记一次。保留 `8d995897c5` 子请求合并与 `15dd9962fa` `[1m]` 抵扣。共享宿主账本回归：临时报 250、最终 25 的未缓存输入只记 25。 |
+| `eaae2d9e8a`（maker-core 部分） | `c886ecdcc4` | Stop 时只有原生回执能证实被消费的插话才算已消费（`requesting` 状态列出的 UUID 随后有响应，或帧内 `user_message_uuid(s)`）；网关复用 response ID 时流式 `message_start` 仍可确认，迟到的旧完整回复不能。与官方相同，「Query 接收过插话」标记改为只在 Stop 或替换 Query 时清除。`25b6fd5200` 的回收链路不变。 |
+| `14eda1caaf`（直连宿主部分） | `837dd82548` | poll 每个 run 可带可选 `walkApproval { connId, requestId }`。宿主只对已授权的直连 Codex run、同一隧道连接上仍未答复的 `fs/walk` 记录确认时间；Codex `turn/start` 把新近确认视为 30 秒续期，可越过 5 分钟进展上限，过期确认不续期。按控制端 + runId 隔离；字段不授予读取权限。旧控制端不发、旧宿主忽略，中转原样转发。 |
+
+不移植：
+
+- `83810800ac`（补计 Claude 后台子代理请求）。官方由 Desktop 宿主代理桥经 `getSubagentTaskUsage(taskId, sdkSessionId)?.billing` 领取回执，
+  CLI 宿主没有这座桥；单移植 maker-core 部分补不了分享账本，还可能与现有累计回执重复计费。
+- `eaae2d9e8a` 的 Desktop coordinator / renderer 部分。本分支 Desktop 本地任务 Stop 后未消费插话仍不会退回队列（第五轮 B 批已记录）。
+- `14eda1caaf` 的控制端发送与供应商组中转部分。cindy-cli 只开放 Claude Code，`createRemoteTaskFactory` 不提供 `codexPath`，
+  不会创建本机 Codex exec-server，走不到 `fs/walk` 确认。
+
+验证（Windows，Vitest 单 worker）：
+
+- 先红后绿：T4 translator 两组 2 + 3 例、generation-timing / usage-tracker 若干例、共享宿主账本例（修复前记 250）；T5
+  `abort-stops-background-tasks.test.ts` 7 例；T6 device-link 解析 2 例、maker-core 截止判定 1 例、cindy-host 运行时续期归属 1 例。
+- 主 Agent 独立复跑：maker-core Claude 计量 11 个文件 202 通过；`abort-stops-background-tasks` 与 `auto-continued-turn-in-flight`
+  116 通过；Codex `client.test.ts` 24 通过；device-link `remoteAgent.test.ts` 22 通过；共享宿主 `guestHost.test.ts` 48 通过；
+  cindy-cli `controller.test.ts` 39 通过；cindy-host `runtime.integration.test.ts` 35 通过、2 个既有 Windows 失败、5 跳过。
+- 类型检查：`packages/device-link`、`packages/maker-core`、`packages/remote-agent-host`、`apps/cindy-host`、`apps/cindy-cli` 通过；
+  `pnpm check:dev-docs` 通过。
+- 未验证：真实 Claude SDK 与新 CLI 的计量、真实 Codex 0.174.0 的 `fs/walk` 确认、新版 Desktop 与自建中转实机互通、Desktop 本地任务的
+  计量展示与插话回收。未部署，未操作任何运行实例，未推送。
+
+第六轮候选清单中剩余「可考虑」各项仍待逐条复核后再决定。
