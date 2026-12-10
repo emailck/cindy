@@ -395,6 +395,7 @@ Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本�
 
 - `83810800ac`（补计 Claude 后台子代理请求）。官方由 Desktop 宿主代理桥经 `getSubagentTaskUsage(taskId, sdkSessionId)?.billing` 领取回执，
   CLI 宿主没有这座桥；单移植 maker-core 部分补不了分享账本，还可能与现有累计回执重复计费。
+  2026-12-10 实测确认 cindy-host 无需此项（见下方「`83810800ac` 实测」）。
 - `eaae2d9e8a` 的 Desktop coordinator / renderer 部分。本分支 Desktop 本地任务 Stop 后未消费插话仍不会退回队列（第五轮 B 批已记录）。
 - `14eda1caaf` 的控制端发送与供应商组中转部分。cindy-cli 只开放 Claude Code，`createRemoteTaskFactory` 不提供 `codexPath`，
   不会创建本机 Codex exec-server，走不到 `fs/walk` 确认。
@@ -410,5 +411,22 @@ Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本�
   `pnpm check:dev-docs` 通过。
 - 未验证：真实 Claude SDK 与新 CLI 的计量、真实 Codex 0.174.0 的 `fs/walk` 确认、新版 Desktop 与自建中转实机互通、Desktop 本地任务的
   计量展示与插话回收。未部署，未操作任何运行实例，未推送。
+
+### `83810800ac` 实测（2026-12-10）
+
+官方修复针对的是 Claude Code 把子代理 `task_notification` 用量报成 0。cindy-host 的受邀者账本不依赖这份通知：
+`packages/remote-agent-host/src/host/guestUsage.ts` 在每轮 `done` 时用 SDK 进程累计的 `modelUsage` 求增量，
+补记流里没出现过的子模型。在线上 cindy-host 实例（当前部署版本，未含第六、七轮提交）只读对账，真值取 Claude Code
+自己写的会话与 `subagents/*.jsonl` 记录（按消息 ID 去重，取每条最后一行的 `usage`），与 `provider-share-usage.json`
+同成员、同日、同模型的增量比较：
+
+- 历史数据：唯一一次子代理（`fork` 类型、前台、Claude Code 2.1.321，14 个请求）所在当天，账本输出 token 比记录多 0.3%，
+  没有少记；其余三个成员日的输出 token 完全相等或账本略多。
+- 后台子代理实测：受邀者任务中由 Opus 主任务启动 Haiku 后台子代理，主回合先于子代理结束。子代理刚结束时账本只记到
+  1026 输出 token（实时回执），子代理结束后自动续跑的那一轮 `done` 结算后为 3644，与 4 个请求的记录之和一致；
+  输入 / 缓存读 / 缓存写也完全一致。同期 Opus 主任务四项增量与记录逐项相等。
+
+结论：cindy-host 分享账本已覆盖前台与后台子代理，不移植 `83810800ac`。未验证：Claude Code 2.1.337 与新部署版本；
+后台子代理跑完后会话不再有下一轮 `done` 时（例如任务被直接关闭）的结算。
 
 第六轮候选清单中剩余「可考虑」各项仍待逐条复核后再决定。
