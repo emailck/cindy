@@ -434,7 +434,8 @@ Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本�
 ## 第八轮移植（2026-12-10）
 
 上游对照推进到 `upstream/main` `d761e870e3`。`9c23701a66` 之后的 66 个提交按 CLI 调用链筛查，只有 `117b5d1690`
-（借用模型时转发 Bash 的 `rg` 回退说明）与 cindy-host 有关；它改的是进入模型 system 段的提示词，本轮未做，需用户确认。
+（借用模型时转发 Bash 的 `rg` 回退说明）与 cindy-host 有关。它改的是进入模型 system 段的提示词，已经用户（本分支维护者）
+确认后移植，见本节表格末行。
 本轮处理第六轮「可考虑」里的 device-link 传输修复。方案先与本机 Codex（`gpt-6-astra`，high）只读讨论定稿，再由 Codex
 分批实现，主 Agent 对照官方 diff 审核、独立复跑后签署提交。用户原则：只关心 cindy-host。
 
@@ -446,6 +447,7 @@ Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本�
 | `3ce4d6461d`（被控端部分）、`2a2451a9c5` | `758c1e7d46` | 同 requestId 的重复 link-open（如自建中转挑战更新后 `relayLinkRetry` 原 id 重送）原样重发当前入站链路已发的 accept，不推进代次、不抬高 `transportBaseSeq`、不重新等确认；`sendLinkAccept` 返回是否为重复应答，`routedClient` 同步。非 scoped 对端的瞬时 `transport-timeout` 与待确认握手交错时保留原确认、原期限与已存 accept，只有匹配确认能恢复。 |
 | `527bb8e14a`（有序 relay 与估速部分） | `3f52c6cf34` | 大队头在有序 relay 上仍处于字节节奏冷却期时，不提前重传其后已发出的 relay 尾帧；队头到期/被 ACK、direct 路径、恢复重放不变。经过重传的 ACK 只能保守降低交付估速（2 B/ms 下限、调和融合），不能提速。现有「冷却期小尾帧提前重传一次」预期按官方新契约改写。`directRuntimeSource.ts` 重新生成：运行时打包引用 `transport.ts`，内存对比确认仅压缩变量名变化。 |
 | `7999f8ef3c`，含 `c7c779a59a` 计时基础与 `527bb8e14a` 自适应心跳 | `f7ffc928a4` | 新增无日志的 `relayHeartbeat.ts`（每个 relay socket 按发送顺序配对 ping/pong，有界 FIFO、溢出计数、未写出撤销）。设置 `pongTimeoutMs` 后，写出的 ping 超期未答即使仍有其他入站帧也经普通断线退避重连；连续慢 pong 重连需逐步拉长的在线时间（30 秒起翻倍，封顶 10 分钟），健康 10 分钟或重新 start 后清零。高 RTT 或近期 relay 重组时有界放宽未答次数与 pong 期限，已给某 ping 的期限不因重组结束收紧；poller 用的 `lastBusinessReceivedAt` 保持独立。cindy-host（`runtime/index.ts`）与 cindy-cli（`link.ts`）均设 `pingIntervalMs: 15_000, pongTimeoutMs: 30_000`，`pongMissLimit` 保持 3。 |
+| `117b5d1690`（maker-core 提示词部分） | 与本条记录同一提交 | **system prompt 改动已确认**。`deviceHostedClaudeNote` 的「search files with Bash (rg, find)」换成官方三句搜索说明：内容用 `rg`、文件名用 `rg --files`；无 `rg` 时用 `grep -r` / `find`（cmd.exe 用 `findstr /s` / `dir /s /b`）；保留 stderr 与退出码，退出码 1 即无匹配，缺命令或读错误报告为搜索失败。固定文本，不含易变内容、不改拼接顺序与工具定义；部署后每个会话仅首个请求重建一次缓存前缀。分支无 `deviceHostedPluginEngineNote`，受邀者 Desktop 执行器的随包 `rg` 不在本分支范围。maker-core device-hosted 相关 12 个测试文件 1287 通过，唯一失败为第六轮已确认的既有「frozen-clock」用例。 |
 
 不移植：
 

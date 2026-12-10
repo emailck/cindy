@@ -216,12 +216,21 @@ export function deviceHostedEnvironmentNote(hosted: DeviceHostedSession, _localW
   return lines.join('\n');
 }
 
+// 执行端（受邀者电脑）不一定装了 rg：给出回退命令，并要求把缺命令/读错误报告为搜索失败，
+// 不能把它们当成「没有匹配」。固定文本，不影响 prompt cache 的前缀稳定性（upstream 117b5d1690）。
+const DEVICE_HOSTED_SEARCH_NOTE = [
+  'Search with the forwarded Bash tool. Use rg for content and rg --files for filenames.',
+  'If rg is unavailable, use grep -r and find (findstr /s and dir /s /b in cmd.exe).',
+  'Keep search stderr and the search exit status visible. Exit 1 from rg or grep means no matches. Report missing commands and read errors as search failures.',
+].join(' ');
+
 /** Claude Code 版：说明文件与命令工具由 Cindy 工具顶替。 */
 export function deviceHostedClaudeNote(hosted: DeviceHostedSession, localWorkingDir: string): string {
   const tools = DEVICE_HOSTED_EXEC_TOOL_NAMES.map((name) => deviceHostedExecToolName(name)).join(', ');
   return [
     deviceHostedEnvironmentNote(hosted, localWorkingDir),
-    `File and shell tools are provided as ${tools}. Use them wherever these instructions mention Bash, Read, Write, Edit or NotebookEdit; search files with Bash (rg, find).`,
+    `File and shell tools are provided as ${tools}. Use them wherever these instructions mention Bash, Read, Write, Edit or NotebookEdit.`,
+    DEVICE_HOSTED_SEARCH_NOTE,
   ].join('\n');
 }
 
