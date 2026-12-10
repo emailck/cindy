@@ -168,4 +168,41 @@ describe('adaptive retransmit interval', () => {
     for (let i = 0; i < 20; i += 1) updateRetransmitEstimate(estimate, 300);
     expect(retransmitBaseMs(estimate, 2_000)).toBe(2_000);
   });
+
+  // #16222 / 527bb8e14a: unit, updateDeliveryEstimate + reliableRetryDelayMs pacing.
+  // Prior coverage only sampled first attempts. Minimal input: 200 KiB / 40s / attempts=2.
+  // Protect cold-start learning, harmonic slowdown, no speedup, invalid attempts and stall floor.
+  it('conservatively learns slow bandwidth from retransmitted deliveries without overestimating fast links', () => {
+    // Cold start on a slow ~5 KiB/s flight link: first 200 KiB delivery took 40s across 2 attempts.
+    const cold: RetransmitEstimate = { srttMs: null, rttVarMs: 0 };
+    updateDeliveryEstimate(cold, 200 * 1024, 40_000, 2);
+    expect(cold.deliveryBytesPerMs).toBeCloseTo((200 * 1024) / 40_000, 5);
+    expect(reliableRetryDelayMs(cold, 2_000, 13, 1, 200 * 1024)).toBe(60_000);
+
+    // Retransmitted samples must never raise an existing slower estimate.
+    const slowBaseline = cold.deliveryBytesPerMs!;
+    updateDeliveryEstimate(cold, 200 * 1024, 10_000, 2);
+    expect(cold.deliveryBytesPerMs).toBe(slowBaseline);
+
+    // Invalid attempts are ignored.
+    updateDeliveryEstimate(cold, 200 * 1024, 50_000, 0);
+    updateDeliveryEstimate(cold, 200 * 1024, 50_000, Number.NaN);
+    expect(cold.deliveryBytesPerMs).toBe(slowBaseline);
+
+    // Harmonic blending absorbs a slow observation without snapping to it;
+    // a later fast first-attempt ACK can still recover the estimate upward.
+    const degraded: RetransmitEstimate = { srttMs: null, rttVarMs: 0, deliveryBytesPerMs: 100 };
+    updateDeliveryEstimate(degraded, 200 * 1024, 40_000, 2);
+    expect(degraded.deliveryBytesPerMs).toBeLessThan(12);
+    expect(reliableRetryDelayMs(degraded, 2_000, 13, 1, 200 * 1024)).toBeGreaterThan(26_000);
+    // First-attempt fast delivery recovers upward.
+    const slowed = degraded.deliveryBytesPerMs!;
+    updateDeliveryEstimate(degraded, 200 * 1024, 2_000, 1);
+    expect(degraded.deliveryBytesPerMs).toBeGreaterThan(slowed);
+
+    // Extreme outage outlier on attempts > 1 is floored so one stall cannot pin goodput near zero.
+    const outage: RetransmitEstimate = { srttMs: null, rttVarMs: 0 };
+    updateDeliveryEstimate(outage, 64 * 1024, 120_000, 4);
+    expect(outage.deliveryBytesPerMs).toBe(2);
+  });
 });

@@ -120,13 +120,37 @@ export interface RetransmitEstimate {
   deliveryBytesPerMs?: number;
 }
 
-/** Only first-attempt ACKs give an unambiguous large-message delivery sample. */
-export function updateDeliveryEstimate(estimate: RetransmitEstimate, bytes: number, elapsedMs: number): void {
-  if (bytes < 64 * 1024 || !Number.isFinite(elapsedMs) || elapsedMs <= 0) return;
+// 重传样本可能包含断流时间，约 2 KB/s 的下限避免一次停顿把估速压到零。
+const MIN_RETRANSMIT_DELIVERY_BYTES_PER_MS = 2;
+
+/** 首发沿用交付估速；重传时间有歧义，只保守降速，不能据此提速。 */
+export function updateDeliveryEstimate(
+  estimate: RetransmitEstimate,
+  bytes: number,
+  elapsedMs: number,
+  attempts = 1,
+): void {
+  if (
+    bytes < 64 * 1024
+    || !Number.isFinite(elapsedMs)
+    || elapsedMs <= 0
+    || !Number.isFinite(attempts)
+    || attempts < 1
+  ) return;
   const sample = bytes / elapsedMs;
   const previous = estimate.deliveryBytesPerMs;
-  // Slow down immediately, recover gradually; bursts must not erase a slow-path observation.
-  estimate.deliveryBytesPerMs = previous === undefined ? sample : Math.min(sample, previous * 0.75 + sample * 0.25);
+  if (attempts <= 1) {
+    // Slow down immediately, recover gradually; bursts must not erase a slow-path observation.
+    estimate.deliveryBytesPerMs = previous === undefined ? sample : Math.min(sample, previous * 0.75 + sample * 0.25);
+    return;
+  }
+  const boundedSample = Math.max(MIN_RETRANSMIT_DELIVERY_BYTES_PER_MS, sample);
+  if (previous === undefined) {
+    estimate.deliveryBytesPerMs = boundedSample;
+    return;
+  }
+  if (boundedSample >= previous) return;
+  estimate.deliveryBytesPerMs = 1 / (0.5 / previous + 0.5 / boundedSample);
 }
 
 export function updateRetransmitEstimate(estimate: RetransmitEstimate, sampleMs: number): void {
