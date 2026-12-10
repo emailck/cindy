@@ -3139,6 +3139,63 @@ describe('DeviceLinkClient', () => {
     h.client.stop();
   });
 
+  /** 测试价值：DeviceLinkClient 公开入口 + fake socket 验证交错 timeout 后的交付与撤权。
+   * 依据 2a2451a9c5 / #16270；原测试未覆盖 accept 与确认之间的反向 timeout。
+   * 最小输入：accept → timeout → 旧确认 → 匹配确认（确认成功／原期限耗尽／撤权）；tier: unit，fake timers。 */
+  // #16270: a timeout close for the opposite direction crosses our fresh link-accept.
+  // Only confirmation of that accept may reopen delivery; a permanent close still wins.
+  it.each(['confirmed', 'no-ack', 'revoked'] as const)('handles a crossed timeout while awaiting link confirmation (%s)', async outcome => {
+    vi.useFakeTimers();
+    const h = makeHarness({ timing: { pingIntervalMs: 600_000 } });
+    const peer = 'dev-b';
+    try {
+      h.client.start();
+      await vi.advanceTimersByTimeAsync(1);
+      const ws = h.current();
+      ws.ack();
+      const resets = vi.fn();
+      const reads = vi.fn();
+      h.client.onPeerTransportReset(resets);
+      h.client.onFrame(env => {
+        if (env.kind === 'link-open' && env.id) {
+          h.client.sendLinkAccept(peer, env.id, { appVersion: '1', allowlistHash: 'test' });
+        }
+        if (env.kind === 'invoke') reads(env.id);
+      });
+      ws.push({ v: PROTOCOL_VERSION, kind: 'link-open', src: peer, id: 'new-open', payload: {
+        controllerName: 'peer', protocolVersion: 1, appVersion: '1', transportStreamId: 'peer-stream',
+        capabilities: [DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, DEVICE_LINK_CAPABILITY_RELIABLE_LINK_CONFIRM, DEVICE_LINK_CAPABILITY_TRANSPORT_TIMEOUT_CLOSE],
+      } });
+      await vi.advanceTimersByTimeAsync(1);
+      const accept = ws.sent.find(env => env.kind === 'link-accept')!.payload as LinkAcceptPayload;
+      const confirm = (linkRequestId: string) => ws.push({ v: PROTOCOL_VERSION, kind: 'push', src: peer,
+        payload: { channel: DEVICE_LINK_TRANSPORT_ACK_CHANNEL, payload: { streamId: accept.transportStreamId, ackSeq: 0, linkRequestId } } });
+      ws.push({ v: PROTOCOL_VERSION, kind: 'link-close', src: peer, payload: { reason: 'transport-timeout' } });
+      const [read] = encodeReliableFrames({ v: PROTOCOL_VERSION, kind: 'invoke', id: 'history', src: peer,
+        payload: { channel: 'local-db:history:query', args: [] } }, 'peer-stream', 1);
+      confirm('old-open');
+      ws.push(read!);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.client.isLinkReady(peer)).toBe(false);
+      expect(reads).not.toHaveBeenCalled();
+      if (outcome === 'no-ack') {
+        await vi.advanceTimersByTimeAsync(30_001);
+        expect(resets).toHaveBeenCalledTimes(1);
+      } else if (outcome === 'revoked') {
+        ws.push({ v: PROTOCOL_VERSION, kind: 'link-close', src: peer, payload: { reason: 'revoked' } });
+      }
+      confirm('new-open');
+      ws.push(read!);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.client.isLinkReady(peer)).toBe(outcome === 'confirmed');
+      expect(reads.mock.calls).toEqual(outcome === 'confirmed' ? [['history']] : []);
+      expect(h.sockets).toHaveLength(1);
+    } finally {
+      h.client.stop();
+      vi.useRealTimers();
+    }
+  });
+
   it('transport-timeout 通知首发失败后按退避重发;对端重开后仍同 seq 续传', async () => {
     vi.useFakeTimers();
     const h = makeHarness({
@@ -11873,5 +11930,51 @@ describe('bounded ordinary direct continuity', () => {
       expect(owner.hasOfflineDirectPath('executor')).toBe(false);
       expect(direct.isOpen()).toBe(false);
     } finally { clock.mockRestore(); owner.stop(); executor.stop(); vi.useRealTimers(); }
+  });
+});
+
+/** 测试价值
+ * - 生产入口与可观察结果：被控端 DeviceLinkClient 对同一 link-open 再到一份时写出的 link-accept 与链路状态。
+ * - Bug／规则依据：2026-12-01 Nara SYNC_TIMEOUT 的修复会让控制端以原 id 重发 link-open，原件也可能送到；第二次应答若
+ *   推高 transportBaseSeq，控制端只认第一份，被控端等不到确认，发往控制端的推送停住。
+ * - 现有覆盖缺口：只覆盖了换 id 的重复 open，没有同 id 的重复 link-open。
+ * - 最小失败输入：open-1 建链确认、排一条 push、本机再向对端建好出站链路（互控）后，又收到 open-1；第二次应答须与第一次相同，并向调用方报告是重发。
+ * - tier：unit，真实 DeviceLinkClient，fake socket 与 fake 计时器。 */
+describe('repeated link-open on the controlled device', () => {
+  const payload = { controllerName: 'Viewer', protocolVersion: 1, appVersion: '1' };
+
+  it('answers a repeated link-open with the accept it already sent, without moving its baseline', async () => {
+    vi.useFakeTimers();
+    const h = makeHarness({ timing: { pingIntervalMs: 600_000, transportRetryIntervalMs: 2_000 } });
+    try {
+      h.client.start(); await vi.advanceTimersByTimeAsync(1); h.current().ack();
+      const replayed: boolean[] = [];
+      h.client.onFrame(e => {
+        if (e.kind === 'link-open' && e.id && e.src) replayed.push(h.client.sendLinkAccept(e.src, e.id, { appVersion: '1', allowlistHash: 'hash' }));
+      });
+      const open = async (id: string) => {
+        h.current().push({ v: PROTOCOL_VERSION, kind: 'link-open', id, src: 'phone', payload: {
+          ...payload, transportStreamId: 'phone-stream', transportBaseSeq: 1,
+          capabilities: [DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT, DEVICE_LINK_CAPABILITY_RELIABLE_LINK_CONFIRM],
+        } });
+        await vi.advanceTimersByTimeAsync(1);
+      };
+      const accepts = () => h.current().sent.filter(e => e.kind === 'link-accept');
+      await open('open-1');
+      h.current().push({ v: PROTOCOL_VERSION, kind: 'push', src: 'phone', payload: { channel: DEVICE_LINK_TRANSPORT_ACK_CHANNEL,
+        payload: { streamId: (accepts()[0]!.payload as { transportStreamId: string }).transportStreamId, ackSeq: 0, linkRequestId: 'open-1' } } });
+      h.client.sendPush('phone', 'test:state', { n: 1 });
+      // 互控：本机对 phone 的出站链路在两份之间建好，也推进同一个 peer 的链路代次。
+      const outbound = h.client.openLink('phone', payload);
+      await vi.advanceTimersByTimeAsync(1);
+      const outboundId = h.current().sent.filter(e => e.kind === 'link-open').at(-1)!.id;
+      h.current().push({ v: PROTOCOL_VERSION, kind: 'link-accept', id: outboundId, src: 'phone', payload: { appVersion: '1', allowlistHash: 'hash',
+        capabilities: [DEVICE_LINK_CAPABILITY_RELIABLE_TRANSPORT], transportStreamId: 'phone-stream', transportBaseSeq: 1 } });
+      await outbound;
+      await open('open-1');
+      expect(accepts()).toHaveLength(2);
+      expect(accepts()[1]).toEqual(accepts()[0]);
+      expect(replayed).toEqual([false, true]);
+    } finally { h.client.stop(); vi.useRealTimers(); }
   });
 });
