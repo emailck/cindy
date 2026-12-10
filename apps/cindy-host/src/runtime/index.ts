@@ -120,6 +120,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
   let latestSocketAttempt: ReturnType<typeof createWebSocket> | undefined;
   let relaySocket: RelaySocket | undefined;
   const client: DeviceLinkClient = new DeviceLinkClient({
+    timing: { pingIntervalMs: 15_000, pongTimeoutMs: 30_000 },
     getWsUrl: () => context.endpoints.deviceLinkApiBaseUrl.replace(/^http/, 'ws').replace(/\/$/, '') + '/api/device-link/ws',
     getToken: async () => {
       try {

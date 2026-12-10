@@ -76,6 +76,7 @@ export function createCliLink(options: CliLinkOptions): CliLink {
   };
   let authRecovery: Promise<void> | undefined;
   const client: DeviceLinkClient = new DeviceLinkClient({
+    timing: { pingIntervalMs: 15_000, pongTimeoutMs: 30_000 },
     getWsUrl: () => options.deviceLinkApiBaseUrl.replace(/^http/, 'ws').replace(/\/$/, '') + '/api/device-link/ws',
     getToken: async () => {
       if (client.getConnectionIssue()?.kind === 'auth-failed') await (authRecovery ?? options.auth.refresh().catch(() => false));
