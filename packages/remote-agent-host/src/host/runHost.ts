@@ -31,6 +31,7 @@ import { DEFAULT_REMOTE_AGENT_LIMITS, type RemoteAgentLimits, type RemoteAgentLi
 import { createHash, randomUUID } from 'node:crypto';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { gunzip } from 'node:zlib';
 
@@ -447,6 +448,8 @@ interface Run {
   trust: RemoteAgentControllerTrust;
   /** 本机侧任务 id：影子目录按它存放，同一任务多次打开共用。 */
   hostSessionId?: string;
+  /** Native session this run resumed, if any (matches a resume racing an older run of it). */
+  resumeSessionId?: string;
   /** 分叉历史中仍可能出现的祖先任务影子目录。 */
   forkWorkspaceIds?: string[];
   imageDeliveryEpoch?: number;
@@ -686,6 +689,13 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
   const shadowLocks = new Map<string, Promise<unknown>>();
   let sweepTimer: ReturnType<typeof setInterval> | null = null;
   const key = (controller: string, id: string) => `${controller}\0${id}`;
+  // Native sessions whose close failed: a resume of the same native session must not start a second
+  // process on its transcript until a retried close succeeds (upstream 258b5e1b08).
+  const unconfirmedNativeStops = new Map<string, Pick<Run, 'controller' | 'hostSessionId' | 'kind' | 'resumeSessionId'> & {
+    nativeId: string;
+    handle: AgentSessionHandle;
+    retry?: Promise<boolean>;
+  }>();
   const limitDeviceOf = (controller: string) => parseProviderSharePeer(controller)?.deviceId ?? controller;
   function usageByDevice(exclude?: Run): Map<string, number> {
     const counts = new Map<string, number>();
@@ -1065,7 +1075,12 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
   function withShadowLock<T>(hostSessionId: string, fn: () => Promise<T>): Promise<T> {
     const prev = shadowLocks.get(hostSessionId) ?? Promise.resolve();
     const next = prev.then(fn, fn);
-    shadowLocks.set(hostSessionId, next.then(() => undefined, () => undefined));
+    const tail = next.then(() => undefined, () => undefined);
+    shadowLocks.set(hostSessionId, tail);
+    // Drop the finished chain so a long-running host keeps no entry per past session (upstream 978fad221c).
+    void tail.finally(() => {
+      if (shadowLocks.get(hostSessionId) === tail) shadowLocks.delete(hostSessionId);
+    });
     return next;
   }
 
@@ -1558,9 +1573,32 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
         withShadowLock(hostSessionId, async () => {
           // 断线后旧实例还没清理就重新打开同一任务时，新旧实例共用同一个影子目录：
           // 先结束旧实例再重建，避免删掉旧 Agent 还在使用的目录，或两个实例争用重建后的目录。
+          // 新版控制端休眠或断网后会自动续跑原会话(带 resumeSessionId)：此时也按原生会话匹配旧实例，
+          // 旧实例仍在启动就拒绝，已在关闭但未结束的也等它结束(上游 258b5e1b08)。
+          const resumingNativeSession = !!run.resumeSessionId;
+          const matchesSession = (other: Run) => other.controller === run.controller
+            && (other.hostSessionId === hostSessionId || (resumingNativeSession && other.kind === run.kind
+              && (other.resumeSessionId === run.resumeSessionId || other.handle?.id === run.resumeSessionId)));
           for (const other of runs.values()) {
-            if (other !== run && other.controller === run.controller && other.hostSessionId === hostSessionId && !other.closing) {
+            if (other === run) {
+              if (resumingNativeSession) break;
+              continue;
+            }
+            if (!matchesSession(other)) continue;
+            if (resumingNativeSession && startingRuns.has(other)) {
+              fail('REMOTE_AGENT_BUSY', 'The previous session is still starting');
+            }
+            if (!other.closing || (resumingNativeSession && other.closedAt === undefined)) {
               await finishRun(other, 'superseded', 'navigation');
+            }
+          }
+          if (resumingNativeSession) {
+            for (const [stopKey, other] of unconfirmedNativeStops) {
+              if (other.controller === run.controller && (other.hostSessionId === hostSessionId
+                || other.kind === run.kind && (other.nativeId === run.resumeSessionId || other.resumeSessionId === run.resumeSessionId))
+                && !await retryUnconfirmedNativeStop(stopKey, other)) {
+                fail('REMOTE_AGENT_BUSY', 'The previous native session could not be confirmed stopped');
+              }
             }
           }
           return prepareShadow(run.controller, payload, hostSessionId, run.trust, run.kind);
@@ -1762,7 +1800,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
         }),
       );
       if (run.closing) {
-        await handle.close({ reason: 'navigation' }).catch(() => undefined);
+        await handle.close({ reason: 'navigation' }).catch(() => rememberUnconfirmedNativeStop(run, handle));
         return;
       }
       run.handle = handle;
@@ -2622,6 +2660,30 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
     return finishing;
   }
 
+  function rememberUnconfirmedNativeStop(run: Run, handle: AgentSessionHandle): void {
+    const { controller, hostSessionId, kind, resumeSessionId } = run;
+    unconfirmedNativeStops.set(key(controller, run.id), { controller, hostSessionId, kind, resumeSessionId, nativeId: handle.id, handle });
+  }
+
+  async function retryUnconfirmedNativeStop(
+    stopKey: string,
+    stop: NonNullable<ReturnType<typeof unconfirmedNativeStops.get>>,
+  ): Promise<boolean> {
+    const retry = stop.retry ??= Promise.resolve().then(() => stop.handle.close({ reason: 'navigation' })).then(
+      () => {
+        unconfirmedNativeStops.delete(stopKey);
+        return true;
+      },
+      () => false,
+    ).finally(() => { stop.retry = undefined; });
+    const timeout = new AbortController();
+    try {
+      return await Promise.race([retry, delay(2_000, false, { ref: false, signal: timeout.signal })]);
+    } finally {
+      timeout.abort();
+    }
+  }
+
   async function finishRunOnce(
     run: Run,
     reason: string,
@@ -2638,6 +2700,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
         if (mode === 'detach' && run.handle.detach) await run.handle.detach({ reason: teardown });
         else await run.handle.close({ reason: teardown });
       } catch (error) {
+        rememberUnconfirmedNativeStop(run, run.handle);
         deps.log?.warn('remote agent close failed', { runId: run.id, error: String(error) });
       }
     }
@@ -3656,6 +3719,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
           ...(trust === 'guest' && deps.groupRelay && providerId ? { groupProviderId: providerId } : {}),
           id: request.runId,
           sessionId: payload.sessionId,
+          ...(payload.options.resumeSessionId ? { resumeSessionId: payload.options.resumeSessionId } : {}),
           authorizedModel: payload.options.model,
           acceptsImageDeliveryReceipts: payload.acceptsImageDeliveryReceipts === true,
           controller,
@@ -3920,7 +3984,7 @@ export function createRemoteAgentHost(deps: RemoteAgentHostDeps) {
         finishForHostStop(run, 'app-quit').then(() => disposeRun(run)),
       );
       // A sweep removes its run from the map before its filesystem cleanup ends.
-      disposal = Promise.allSettled([...stopping, ...runDisposals.values()]).then(results => {
+      disposal = Promise.allSettled([...stopping, ...runDisposals.values()]).finally(() => unconfirmedNativeStops.clear()).then(results => {
         for (const result of results) {
           if (result.status === 'rejected') deps.log?.warn('remote agent disposal failed', { error: String(result.reason) });
         }

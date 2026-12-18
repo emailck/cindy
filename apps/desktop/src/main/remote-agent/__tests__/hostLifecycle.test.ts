@@ -3,7 +3,7 @@
  *  - 影子工作目录(同步过去的项目与个人说明副本)在任务收尾后删除，替换实例还在用时保留；
  *  - 去重 / 丢弃路径上的上传载荷显式取走，不留着占暂存配额到过期。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { gzipSync } from 'node:zlib';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -446,6 +446,44 @@ describe('idle reclaim by the provider', () => {
     };
     return { host, handle: () => handle, pass, rows, cursor: () => cursor };
   }
+
+  // Upstream 258b5e1b08 (host half), unit through the real run client: new controllers resume the
+  // original native session after sleep or a network drop. If the previous run's native close failed,
+  // starting the resume would put two Claude processes on one transcript. Minimal failing input: one
+  // close that throws, then an open with resumeSessionId. (The upstream timeout variant needs a 2s real
+  // wait and is left out.)
+  it.each(['closed', 'rejected'] as const)('resumes a native session only after its previous handle stops (%s)', async outcome => {
+    const { host, handle } = await openBusy(0, { turn: false, background: 0, wake: 0 });
+    const original = handle();
+    let nativeExited = outcome === 'closed';
+    const close = vi.spyOn(original, 'close').mockImplementation(async () => {
+      if (!nativeExited) throw new Error('native process still running');
+    });
+    const controller = 'controller-1';
+    try {
+      await host.handle(controller, { op: 'close', runId: RUN_1, mode: 'close', reason: 'navigation' });
+      await settle();
+      const payload = { ...openPayload('task-1'), options: { model: 'claude-opus', resumeSessionId: original.id } };
+      const openRunClient = (id: string) => new RemoteAgentRunClient(id, new RemoteAgentPoller(async requests => {
+        return await host.handle(controller, requests[0]);
+      }), { onEvent() {}, onState() {}, onClosed() {}, onWs() {}, async onRequest() { throw Error('unexpected request'); } }, randomUUID);
+      const client = openRunClient(RUN_2);
+      if (outcome === 'rejected') {
+        await expect(client.open('claude-code', payload)).rejects.toThrow('could not be confirmed stopped');
+        expect(handle()).toBe(original);
+        client.abandon('test-finished');
+        nativeExited = true;
+      }
+      const replacement = outcome === 'closed' ? client : openRunClient(randomUUID());
+      await expect(replacement.open('claude-code', payload)).resolves.toMatchObject({ id: original.id });
+      expect(handle()).not.toBe(original);
+      expect(close).toHaveBeenCalledTimes(outcome === 'closed' ? 1 : 3);
+      replacement.abandon('test-finished');
+    } finally {
+      host.dispose();
+      await settle();
+    }
+  });
 
   // Unit regression: app shutdown used to mark even idle runs aborted. Read the
   // real shutdown stream, including the reason an older controller will see.
