@@ -170,6 +170,9 @@ export const SENSITIVE_ANTHROPIC_ENV_KEYS = [
   // process.env 继承外层会话的值 —— 那时 host 判定的「不要设」在 SDK 的
   // `{...process.env, ...userEnv}` 合并里根本不生效(我们只能覆盖,删不掉)。
   'CLAUDE_CODE_SUBAGENT_MODEL',
+  // Internal small-model calls: the host pins this per session (#3557) or leaves the CLI default;
+  // an inherited value would silently route every session's internal calls (upstream e63dd577ac).
+  'ANTHROPIC_SMALL_FAST_MODEL',
 ] as const;
 
 /**

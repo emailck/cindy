@@ -1,4 +1,5 @@
 import { collectNativeToolMedia, type NativeToolMedia } from '@cindy/maker-shared/tool-process-media';
+import { CLAUDE_SESSION_LOGIN_MISMATCH_REASON } from '@cindy/maker-shared/error-redaction';
 /**
  * Claude Code SDKMessage → maker-core 语义 AgentEvent 翻译器。
  *
@@ -97,6 +98,8 @@ export interface TurnState {
     modelAccessDenied?: boolean;
     retryAttempt?: number;
     maxRetries?: number;
+    /** The stored-login refusal for a session begun under another sign-in (upstream d922181c6b). */
+    sessionLoginMismatch?: boolean;
   } | null;
   /**
    * 本 turn 是否由 maker 侧主动 interrupt(用户点停止 handle.abort() / upstream
@@ -1113,6 +1116,7 @@ function handleSystem(
         : `SDK API request failed: ${sdkError} (${statusLabel}${retryLabel})`,
       sdkError,
       ...(hasAssistantEnvelope ? { agentMeta: previous.agentMeta } : {}),
+      ...(hasAssistantEnvelope && previous.sessionLoginMismatch ? { sessionLoginMismatch: true } : {}),
       modelAccessDenied: hasAssistantEnvelope
         ? previous.modelAccessDenied
         : isModelAccessDenied(msg.error ?? '', msg.error_status ?? undefined),
@@ -1432,11 +1436,45 @@ function recordRootEmittedText(ctx: TranslateContext, text: string, parentToolUs
   ctx.turn.uiEmittedText += text;
 }
 
+// Claude Code refuses to resume a session begun under another sign-in (upstream d922181c6b,
+// c17f11cac8). Its text suggests /fork, which a shared-provider guest cannot run; report a fixed
+// message with a reason the client can explain instead.
+const SESSION_LOGIN_REFUSAL = "Nothing was sent: this session can't continue on your current sign-in.";
+const SESSION_LOGIN_GUIDANCE = `${SESSION_LOGIN_REFUSAL} To continue it here, sign in again with the account or API key it began with. To keep your current sign-in, start a new session`;
+const SESSION_LOGIN_REFUSALS = new Set([
+  SESSION_LOGIN_REFUSAL,
+  `${SESSION_LOGIN_GUIDANCE}.`,
+  `${SESSION_LOGIN_GUIDANCE}, or run /fork to continue in a copy. The copy sends this session's earlier messages with your current sign-in.`,
+]);
+const SESSION_LOGIN_MESSAGE = 'Claude Code cannot resume this session with the current sign-in. Use the original account or API key, or start a new session.';
+
+function isSessionLoginMismatch(
+  msg: {
+    error?: string; parent_tool_use_id?: string | null;
+    api_error?: unknown; api_error_params?: unknown; apiError?: unknown; apiErrorParams?: unknown;
+  },
+  text: string,
+): boolean {
+  if (msg.error !== 'invalid_request' || msg.parent_tool_use_id != null) return false;
+  const refusal = (msg.api_error_params as { refusal?: unknown } | null | undefined)?.refusal;
+  if (msg.api_error === 'stored_login_refused' && (refusal === 'session_owner' || refusal === 'session_owner_profile')) return true;
+  const params = msg.apiErrorParams;
+  if (msg.apiError !== undefined || params !== undefined) {
+    return msg.apiError === 'stored_login_refused' && typeof params === 'object' && params !== null
+      && 'refusal' in params && params.refusal === 'session_owner_profile';
+  }
+  return SESSION_LOGIN_REFUSALS.has(text);
+}
+
 function handleAssistant(
   msg: {
     message?: { content?: Array<Record<string, unknown>>; usage?: Record<string, number | undefined> };
     error?: string;
     parent_tool_use_id?: string | null;
+    api_error?: unknown;
+    api_error_params?: unknown;
+    apiError?: unknown;
+    apiErrorParams?: unknown;
   },
   queue: EventQueue,
   ctx: TranslateContext,
@@ -1476,10 +1514,21 @@ function handleAssistant(
       .filter(Boolean)
       .join('\n')
       .trim();
+    if (isSessionLoginMismatch(msg, errorText)) {
+      ctx.turn.pendingApiError = {
+        message: SESSION_LOGIN_MESSAGE,
+        sdkError: msg.error,
+        agentMeta: assistantMeta,
+        sessionLoginMismatch: true,
+      };
+      return;
+    }
     const errorMessage = errorText || `SDK error: ${msg.error}`;
     const errorSignals = extractNonSecretErrorSignals(errorMessage);
+    const previousApiError: Partial<NonNullable<TurnState['pendingApiError']>> = { ...ctx.turn.pendingApiError };
+    delete previousApiError.sessionLoginMismatch;
     ctx.turn.pendingApiError = {
-      ...ctx.turn.pendingApiError,
+      ...previousApiError,
       message: redactSensitiveText(errorMessage),
       sdkError: redactSensitiveText(msg.error),
       agentMeta: assistantMeta,
@@ -2063,6 +2112,7 @@ function handleResult(
     };
     modelUsage?: Record<string, { inputTokens?: number; outputTokens?: number; costUSD?: number; contextWindow?: number }>;
     result?: string;
+    errors?: string[];
   },
   queue: EventQueue,
   ctx: TranslateContext,
@@ -2083,6 +2133,14 @@ function handleResult(
       interruptGeneration: ctx.turn.interruptGeneration,
     });
     return;
+  }
+  const sessionLoginMismatch = msg.is_error === true && ctx.turn.pendingApiError?.sessionLoginMismatch === true;
+  if (sessionLoginMismatch) {
+    msg = {
+      ...msg,
+      ...(msg.result !== undefined ? { result: SESSION_LOGIN_MESSAGE } : {}),
+      ...(msg.errors !== undefined ? { errors: [SESSION_LOGIN_MESSAGE] } : {}),
+    };
   }
   const finalText = (typeof msg.result === 'string' && msg.result.length > 0)
     ? msg.result
@@ -2526,7 +2584,19 @@ function handleResult(
   // 后 drain 出的 error_during_execution result 不是上游失败, 补 error 会把"用户点
   // 停止"误报成"执行失败"、并让 watchdog 场景双发 banner(见 TurnState 字段注释)。
   let modelAccessMessage: string | undefined;
-  if (msg.is_error && !ctx.turn.interruptRequested) {
+  if (sessionLoginMismatch && !ctx.turn.interruptRequested) {
+    queue.push({
+      type: 'error',
+      data: {
+        message: SESSION_LOGIN_MESSAGE,
+        sdkError: 'invalid_request',
+        reason: CLAUDE_SESSION_LOGIN_MISMATCH_REASON,
+        isTerminal: true,
+      },
+      source: 'claude-code',
+      agentMeta: ctx.turn.pendingApiError?.agentMeta,
+    });
+  } else if (msg.is_error && !ctx.turn.interruptRequested) {
     const pendingApiError = ctx.turn.pendingApiError;
     const rawResult = typeof msg.result === 'string' ? msg.result.trim() : '';
     const resultSignals = extractNonSecretErrorSignals(rawResult);

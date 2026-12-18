@@ -1,4 +1,6 @@
 export const REMOTE_COMPACT_ENCRYPTED_CONTENT_REASON = 'remote-compact-encrypted-content';
+/** Claude Code refused to resume a session begun under another sign-in (upstream d922181c6b). */
+export const CLAUDE_SESSION_LOGIN_MISMATCH_REASON = 'claude-session-login-mismatch';
 
 /**
  * Raw failures require explicit ciphertext evidence. For persisted UI errors,
