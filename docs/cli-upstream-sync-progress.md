@@ -509,3 +509,55 @@ Codex 看门狗限当前原生回合。`maker-core` 的改动同样作用于本�
 - 既有失败：cindy-cli `remote.integration.test.ts`「rechecks per-share trust for each credential operation …」提示次数期望 2、
   实际 3，在只暂存本批改动的 HEAD 上同样失败。
 - 未验证：真实高 RTT / 弱网与真实官方中转下的慢 pong 重连、与新版 Desktop 和 Mobile 控制端的实机互通。未部署，未操作任何运行实例，未推送。
+
+## 第九轮移植（2026-12-18）
+
+上游对照从 `d761e870e3` 推进到 `upstream/main` `0f45b77120`（2026-12-18）。区间内有 2296 个非合并提交，278 个落在 CLI 调用链上
+（Desktop `device-link` / `providerShare*`、`remote-agent`、`packages/device-link`、中转、maker-core 的 Claude / Codex 与工具清单）。
+用户要求只处理其中**与分享相关**的内容，第六轮遗留的「可考虑」候选本轮不处理；构建和验证只做 cindy-host、cindy-cli 及它们用到的共享包。
+
+做法：三路只读筛选后定稿计划。原定由本机 Codex 先讨论再实现，但 Codex 唯一的上游 `aicoco.xyz` 持续返回 503，用户决定改由主 Agent 直接实现。
+每项都对照官方 diff 手工移植并先红后绿，完成后另起独立子 Agent 对照上游复审，复审意见已修复（见表格末行）。
+
+**协议与服务端合同**：没有新增 device-link 帧、字段、能力位或权限，自建中转不需要改。服务端合同 cindy-server#2313（上游 `f1398c6387`）
+带来一个宿主无法拒绝的行为变化：受邀者用链接后直接加入（`approved`），链接有效期 24 小时，不再经过主人审批，旧的待审批流程只用来兼容旧服务端。
+分支的解析器本来就接受 `approved`，也会忽略新增的 `links` 字段，所以不改代码也不会出错；本轮补的是主人的管理能力。
+
+| 官方提交 | 本分支提交 | 内容 |
+| --- | --- | --- |
+| `f1398c6387`、`6f5865abe4` | `73ebf3e3d9` | device-link 解析可选的未使用链接列表并新增 `revokeLink`；cindy-host 的 `share list` 带出未使用链接，新增 `share revoke-link LINK_ID`；直加成员加入时通知主人（首次读名单只建基线；通知只含成员 ID、昵称和加入时间）；从未出现在名单里的成员第一次发帧时立即读一次名单；429 冷却封顶在名单有效期（65 秒）结束前 15 秒，最短 5 秒；cindy-cli 收到 `approved` 时不再打印占位配对码和「等待同意」，文案不再承诺「5 分钟」或「必须同意」。`PROVIDER_SHARE_LINK_TTL_MS` 仍为 5 分钟：分支里只有 Desktop 和 Mobile 读它，上游在同一提交里也一起改了这些读取方，单改常量会改变分支 Desktop 的行为。 |
+| `f2c6a2cd1a`、`301dbe509e`、`c4422171f7`（maker-core 常量） | `b15cb7e68a`、`9a936e817d` | Codex app-server 的 stdout 只按 `\n` 分帧（readline 会在 U+2028/U+2029 处切开 JSON，导致恢复会话卡到超时）；非法帧只记录长度，因为在分享宿主上那是受邀者的对话内容。`turn/start`、`turn/steer` 含孤立代理项时，发送前就拒绝。宿主托管线程 RPC 的静默窗口从 30 秒改为 60 秒，5 分钟上限不变。孤立代理项的判断用 `/[\uD800-\uDFFF]/u`，不用 `String#isWellFormed`，因为 remote-agent-host 的 TS lib 没有声明它。 |
+| `70bd3d3245`、`d922181c6b`、`c17f11cac8`（translator 部分）、`e63dd577ac` | `377e00d958` | `tools/claude/latest.json` 升到 2.1.351，与官方逐字节一致；Claude Agent SDK 仍为 0.3.292，不动 lock 文件（SDK 通过 `pathToClaudeCodeExecutable` 启动固定版本的二进制，没有 CLI 版本门槛；上游同样拿较旧的 SDK 0.3.321 配 2.1.351）。新版 Claude 拒绝续跑「用另一个登录身份开的会话」时，translator 改为发出固定的终态错误（reason `claude-session-login-mismatch`），不再透传原生提示里的 `/fork` 和账号信息。父进程继承的 `ANTHROPIC_SMALL_FAST_MODEL` 不再传给 Claude。 |
+| `05d051b9b0` | `7e1c6e28fc` | **system prompt 改动已确认**（分支维护者，第九轮）。`deviceHostedClaudeNote` 末尾追加 6 行固定说明，与官方逐字一致：Claude Code 跑在模型电脑上，项目和转发的 `cindy_exec` 在任务电脑上，原生 Environment 和临时目录描述的是模型电脑。拼接顺序不变，也不含易变内容；部署后每个会话的首个请求会重建一次缓存前缀。 |
+| `258b5e1b08`（宿主部分）、`978fad221c`（runHost 部分） | `2f06ef086b` | 新版控制端在休眠或断网后会带 `resumeSessionId` 续跑原会话。宿主现在也按原生会话匹配旧实例：旧实例还在启动就拒绝，正在关闭的等它结束；原生会话关闭失败时记下来，续跑前重试关闭一次（最多等 2 秒），失败就返回 `REMOTE_AGENT_BUSY`，不再让第二个 Claude 进程写同一份会话记录。另外，`withShadowLock` 跑完后删掉对应条目。分支没有 archive marker，那部分不移植。 |
+| 复审跟进 | `65ddec0c30` | 受邀者能强制触发的名单读取，改成与上游一致的全局每 5 秒一次（原先是 1 秒），外加每个成员每分钟一次；`revoke-link` 不再先读名单，后续刷新失败也不再报失败（本地先移除，再在后台刷新）；429 测试补上下两个方向的边界，人为让宿主无视 Retry-After 时三个用例都会失败。 |
+
+不移植：
+
+- 用户决定不做：`1138d1d2a4`（按成员设 30 天 token 上限，不做也不会回退，新版受邀端在宿主不发相关字段时行为不变）；Codex package 0.178.0。
+- `20a982d623`：修的是上游 `01b3aa540e` 的「超长行信封窥探」，本分支没有这套机制。
+- `c4422171f7` 的宿主部分（`fs/getMetadataBatch` 只读批处理、本机捷径、批量进度计入链路活动）：分支里还没有这个方法。本地 Codex 二进制（0.166.0）也不发它，无法证明 0.174.0 会用到；等以后升级 Codex 时一起做。
+- `894644d796`（Codex 分享的 run 在启动中被关闭时，先取消启动、等收尾后再关隧道）：只影响 Codex 分享，而且要在启动的几秒内取消才会触发。它需要改 maker-core 的启动信号和宿主收尾顺序，配套测试有 300 多行，留到下一轮。
+- `71a873951f`、`0c5ae7fa07`（cindy-cli 作为受邀者时重发 link-open）：宿主侧已经能对重复请求重发 accept（`758c1e7d46`），不移植也安全，留作候选。
+- 与分享无关的 cindy-cli 执行器修复：`182f493f7b`/`0ac52e05bd`、`36c4853ab4`、`f75f387b3b`/`6cffd94217`、`41c3fd5e4b`。
+- 其余均为 Desktop、受邀端界面、Agent-Net、供应商组、插件引擎、共享任务等，不在 CLI 调用链上。
+- 另见：Desktop 的 `get_session_quota` 对分享来源只支持 `xd` 余额，查不到 Claude / Codex 订阅额度。这是 Desktop 的问题，宿主侧额度通道正常（线上实例 `share quota` 显示 enabled、ready）。
+
+验证（Windows，Vitest 单 worker；只验证 cindy-host、cindy-cli 及其共享包）：
+
+- 先红后绿：device-link `providerShare.test.ts` 1 例；cindy-host `share-manager.test.ts` 新增 3 例（直加成员准入与通知、冷却上限、`revoke-link`）；
+  `runtime.integration.test.ts` 改写 Retry-After 两例（按新合同，第 50 秒左右重读一次，名单不过期）；cindy-cli `received.test.ts` 1 例；
+  maker-core `stdioTransport.test.ts` 3 例（旧代码上会话恢复卡到 5 秒超时）、`client.test.ts` 3 例、`device-hosted-guest.test.ts` 的静默窗口、
+  `translator-error-result.test.ts` 6 个正例、`env-builder.test.ts` 的继承变量用例、`device-hosted.test.ts` 1 例；
+  共享宿主 `hostLifecycle.test.ts` 的续跑竞态（「关闭失败」变体在旧代码上失败）。上游的「关闭超时」变体依赖 2 秒真实等待，没有纳入。
+- 变异检查：人为让宿主无视 Retry-After（固定 5 秒冷却），三个 429 用例全部失败。
+- 主 Agent 复跑：maker-core 相关 19 个测试文件 445 通过、11 跳过；共享宿主 `hostLifecycle` + `guestHost` 83 通过；
+  cindy-host 全套 122 通过、9 跳过、4 失败；cindy-cli 全套 114 通过、2 跳过、4 失败（失败均为下列既有项）。
+- 类型检查：`packages/device-link`、`packages/maker-core`、`packages/remote-agent-host`、`apps/cindy-host`、`apps/cindy-cli` 通过。
+  `packages/maker-shared` 自身检查在未改动的 `botGroupProcess.ts` 上报 `findLastIndex` 缺 lib，为既有问题。
+- 构建：`pnpm --filter @cindy/host build`、`pnpm --filter @cindy/cli build` 通过（esbuild 对未改动的 `image-resizer.ts` 的 direct-eval 提示为既有）。
+- Linux 资产（流式下载计算大小与 SHA256，不落盘）：Claude 2.1.351 linux-x64、linux-arm64 共 2 个，全部与清单一致（2/2）。
+- 既有失败未变化：cindy-host `runtime.integration.test.ts` 2 项（跨账号发现、POSIX 本地分享管理）、`share-quota.test.ts` 2 项（Windows 偏好重读）；
+  cindy-cli `App.test.tsx` 3 项、`remote.integration.test.ts` 信任提示次数 1 项。
+- 未验证：新服务端直加合同的实机联调（真实的 `links` 与 `revoke-link` 响应）、新版 Desktop 与宿主的实机互通、Claude 2.1.351 与 SDK 0.3.292 的真实配对、
+  真实账号下的登录身份不符拒绝、Linux 上运行测试。未部署，未操作任何运行实例，未推送。
