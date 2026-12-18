@@ -221,11 +221,15 @@ describe('Node provider host', () => {
       expect(reads).toBe(2);
       await advance(7);
       expect(await guest('unknown', stranger)).toMatchObject({ ok: false });
+      // An unknown member during the cooldown does not force a read.
+      expect(reads).toBe(2);
       expect(await guest('still-trusted')).toMatchObject({ ok: true });
       await expect(h.execute({ action: 'pause', id: memberId })).rejects.toThrow('rate limited');
       expect(posts).not.toHaveBeenCalled();
       await advance(58);
       expect(readAt.length).toBeGreaterThan(2);
+      // The retry waits out the capped cooldown (trust end - 15s after the 429) and lands before expiry.
+      expect(readAt[2] - readAt[1]).toBeGreaterThanOrEqual(65_000 - 15_000 - (readAt[1] - readAt[0]) - 1_000);
       expect(readAt[2] - readAt[0]).toBeLessThan(65_000);
       expect(await guest('expired')).toMatchObject({ ok: false, error: { code: 'ACCESS_REVOKED' } });
       limited = false;
@@ -375,8 +379,9 @@ describe('Node provider host', () => {
       await refreshed;
       open(reconnected, 'new-link');
       inbound(reconnected, 'invoke', 'new-reply', list);
-      // An unlisted member's first frame now waits for one roster read (direct-add admission),
-      // which includes the generation cleanup's real file I/O.
+      // The owner's `list` above joined a background read that started before the re-add, so the
+      // member is still unlisted when it reconnects; its first frame now waits for one roster read
+      // (direct-add admission), which includes the generation cleanup's real file I/O.
       await vi.waitFor(() => expect(reconnected.result('new-reply')).toBeDefined());
       expect(reconnected.result('old-reply')).toBeUndefined();
       if (action === 'remove') await expect(stat(home)).rejects.toMatchObject({ code: 'ENOENT' });

@@ -205,20 +205,31 @@ describe('CLI provider share management', () => {
       h.limit(true);
       await expect(h.manager.refresh(true)).rejects.toThrow('rate limited');
       h.limit(false);
+      const listReads = () => h.request.mock.calls.filter(([url]) => !/\/(links|approve|pause|remove|revoke|identity-card)/.test(url)).length;
+      const readsBefore = listReads();
+      // Cooldown is capped at 65s trust - 15s headroom after the 429 (10s + 40s), not lifted earlier.
+      monotonic.mockReturnValue(40_000);
+      await h.manager.refresh();
+      expect(listReads()).toBe(readsBefore);
       monotonic.mockReturnValue(50_001);
       await h.manager.refresh();
+      expect(listReads()).toBe(readsBefore + 1);
       monotonic.mockReturnValue(70_000);
       expect(h.manager.access(h.peer)).not.toBeNull();
     } finally { vi.restoreAllMocks(); }
   });
   // f1398c6387: an unused link now admits anyone holding it for 24h; the owner needs to revoke it
-  // before use. Unit; covers the socket command parser and the REST call it produces.
-  it('revokes an unused link by its digest even while serving is disabled', async () => {
+  // before use. Unit; covers the socket command parser and the REST call it produces. Revoking
+  // needs no roster read, so a rate-limited list (e.g. guest-driven reads) cannot block it or turn
+  // a completed revocation into a reported failure.
+  it('revokes an unused link by its digest even while serving is disabled or the list is rate limited', async () => {
     const h = fixture();
     const digest = 'c'.repeat(64);
     expect(() => parseShareCommand(['revoke-link', 'not-a-digest'])).toThrow();
     h.disable();
+    h.limit(true);
+    h.request.mockClear();
     await expect(h.manager.execute(parseShareCommand(['revoke-link', digest]))).resolves.toEqual({ ok: true });
-    expect(h.request.mock.calls.some(([url]) => url.endsWith(`/links/${digest}/revoke`))).toBe(true);
+    expect(h.request.mock.calls[0]?.[0]).toMatch(new RegExp(`/links/${digest}/revoke$`));
   });
 });

@@ -18,9 +18,10 @@ const ROSTER_TRUST_MS = 65_000;
 const ROSTER_REFRESH_HEADROOM_MS = 15_000;
 const ROSTER_REFRESH_MIN_DELAY_MS = 5_000;
 // Direct-add servers admit guests without an owner request, so the first frame of a new member
-// may arrive before the 5s roster throttle allows a read. Bounded per member and globally.
+// may arrive before the 5s background throttle allows a read. Guest-forced reads are bounded like
+// upstream's on-demand peer check (one per 5s across all guests) and once a minute per member.
 const UNKNOWN_MEMBER_REFRESH_PER_MEMBER_MS = 60_000;
-const UNKNOWN_MEMBER_REFRESH_MIN_INTERVAL_MS = 1_000;
+const UNKNOWN_MEMBER_REFRESH_MIN_INTERVAL_MS = 5_000;
 const UNKNOWN_MEMBER_TRACK_LIMIT = 256;
 
 export function createShareManager(options: {
@@ -173,6 +174,17 @@ export function createShareManager(options: {
   }
   async function execute(command: ShareCommand) {
     if (command.action === 'usage' || command.action === 'quota') throw new Error('Share quota and usage settings are handled by the host.');
+    if (command.action === 'revoke-link') {
+      // Revoking an unused link needs no roster read, so a rate-limited list cannot block it, and
+      // a failed follow-up read must not report a revocation the server already made (upstream
+      // applies it locally and refreshes in the background). Allowed while serving is disabled.
+      if (!options.current()) throw new Error('Sharing unavailable');
+      mutationEpoch++;
+      try { await api.revokeLink(command.id!); } finally { mutationEpoch++; }
+      shares = shares.map(share => share.links ? { ...share, links: share.links.filter(item => item.linkId !== command.id) } : share);
+      void refresh(true).catch(() => undefined);
+      return { ok: true };
+    }
     await refresh(true);
     if (!options.current()) throw new Error('Sharing unavailable');
     if (['link', 'approve', 'resume'].includes(command.action) && !options.enabled()) throw new Error('Sharing is disabled');
@@ -187,10 +199,7 @@ export function createShareManager(options: {
         deviceName: PROVIDER_SHARE_NEUTRAL_DEVICE_NAME, identityCard: identity.card });
       return { url: buildProviderShareLink(link.invitation, options.server), expiresAt: link.expiresAt };
     }
-    if (command.action === 'revoke-link') {
-      // Unused links admit directly on new servers; revoking stays available while serving is disabled.
-      mutationEpoch++; await api.revokeLink(command.id!); mutationEpoch++;
-    } else if (command.action === 'approve' || command.action === 'reject') {
+    if (command.action === 'approve' || command.action === 'reject') {
       const request = shares.flatMap(share => share.requests).find(item => item.requestId === command.id);
       if (!request || Date.parse(request.expiresAt) <= Date.now()) throw new Error('Request unavailable');
       if (command.action === 'approve') {
