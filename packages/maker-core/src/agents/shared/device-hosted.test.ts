@@ -125,6 +125,37 @@ describe('deviceHostedEnvironmentNote', () => {
   });
 });
 
+// Upstream 05d051b9b0 (system prompt change confirmed by the branch maintainer, round 9): a hosted
+// Claude Code saw its native Environment/scratchpad on the model computer and took it for the
+// project computer. Unit; the note is the system text the hosted session receives.
+describe('deviceHostedClaudeNote', () => {
+  it('tells which computer holds the project and which runs Claude Code, after the shared Workspace', () => {
+    const session = hosted({ platform: 'win32', shell: 'bash' });
+    const workspace = deviceHostedEnvironmentNote(session, '/shadow');
+    const note = deviceHostedClaudeNote(session, '/shadow');
+
+    expect(workspace).not.toMatch(/model computer|task computer|scratchpad/);
+    expect(note.startsWith(`${workspace}\n`)).toBe(true);
+    expect(note).toContain('Search with the forwarded Bash tool. Use rg for content and rg --files for filenames.');
+    expect(note).toContain('Claude Code runs on the model computer. The project is on the task computer, where the forwarded `cindy_exec` file and shell tools run.');
+    expect(note).toContain('shadow working directory, platform, Git status and scratchpad in its native `Environment` on the model computer');
+    expect(note).toContain("Use `# Workspace` for the project path and Git status and for the task computer's platform, OS version and shell.");
+    expect(note).toContain('The native scratchpad is visible only on the model computer.');
+    expect(note.endsWith('Give the user workspace-relative paths or delivered links for project files and artifacts.')).toBe(true);
+  });
+
+  it.each([false, true])('omits private paths and tunnel details (guest: %s)', (guest) => {
+    const note = deviceHostedClaudeNote(hosted({
+      guest,
+      homeDir: '/private-fixture/task-home-canary',
+      tunnelUrl: 'http://model-host-canary.invalid/',
+      tunnelToken: 'private-route-canary',
+    }), '/private-fixture/model-shadow-canary');
+
+    expect(note).not.toMatch(/task-home-canary|model-host-canary|private-route-canary|model-shadow-canary/);
+  });
+});
+
 describe('parseClaudeAgentToolRule', () => {
   it('reads name, tools and disallowedTools from frontmatter', () => {
     expect(parseClaudeAgentToolRule([
