@@ -84,9 +84,12 @@ export async function runReceived(args: readonly string[], deps: ReceivedDeps): 
       const answer = (await deps.ask(t('received.confirm'))).trim().toLowerCase();
       if (answer !== 'y' && answer !== 'yes' && answer !== '是') { output(t('received.cancelled')); return 1; }
       let state = await shares.request(value);
-      output(t('received.pairing', { code: state.pairingCode }));
-      output(t('received.waitDescription', vars));
-      output(t('received.waiting', vars));
+      // Direct-add servers (f1398c6387) admit at once and return a placeholder pairing code.
+      if (state.status === 'pending') {
+        output(t('received.pairing', { code: state.pairingCode }));
+        output(t('received.waitDescription', vars));
+        output(t('received.waiting', vars));
+      }
       while (state.status === 'pending') {
         try { await deps.wait(POLL_MS); }
         catch { output(t('received.stillPending', { id: state.requestId })); return 0; }

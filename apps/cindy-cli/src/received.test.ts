@@ -26,7 +26,7 @@ const INVITATION = 'a'.repeat(43);
 const LINK = buildProviderShareLink(INVITATION, SERVER);
 const owner = { displayName: 'Magi', avatarUrl: null, region: 'global' };
 
-function service(options: { state?: string; statuses?: string[]; received?: unknown[] } = {}) {
+function service(options: { state?: string; statuses?: string[]; received?: unknown[]; direct?: boolean } = {}) {
   const calls: Array<{ path: string; method: string; body?: unknown }> = [];
   const statuses = [...(options.statuses ?? ['approved'])];
   const transport = {
@@ -37,7 +37,9 @@ function service(options: { state?: string; statuses?: string[]; received?: unkn
       calls.push({ path, ...init });
       const base = '/api/device-link/provider-shares';
       if (path === `${base}/preview`) return { shareId: 'share-1', providerId: 'anthropic', providerLabel: 'Anthropic', deviceName: 'Cindy', owner, state: options.state ?? 'unused', expiresAt: new Date().toISOString() };
-      if (path === `${base}/requests`) return { requestId: 'req-1', status: 'pending', pairingCode: '4821', expiresAt: new Date().toISOString() };
+      if (path === `${base}/requests`) return options.direct
+        ? { requestId: 'req-1', status: 'approved', pairingCode: '0000', expiresAt: new Date().toISOString(), shareId: 'share-1', memberId: 'member-1' }
+        : { requestId: 'req-1', status: 'pending', pairingCode: '4821', expiresAt: new Date().toISOString() };
       if (path === `${base}/requests/req-1`) return { requestId: 'req-1', status: statuses.shift() ?? 'pending', pairingCode: '4821', expiresAt: new Date().toISOString() };
       if (path === `${base}/received`) return { shares: options.received ?? [] };
       throw new Error(`unexpected ${path}`);
@@ -83,6 +85,17 @@ describe('cindy received', () => {
     expect(api.calls.find(call => call.path === '/api/me/identity-card')?.body)
       .toEqual({ audience: 'cindy-provider-share', purpose: 'share-request', nonce: createHash('sha256').update(INVITATION).digest('hex') });
     expect(lines).toContain('Pairing code: 4821');
+    expect(lines.at(-1)).toBe('Magi shared Anthropic with you. Choose it with /model in cindy.');
+  });
+
+  // f1398c6387: direct-add servers answer the request with `approved` and a placeholder code.
+  // Previously the CLI still printed "Pairing code: 0000" and "Waiting for Magi to approve".
+  // Unit; minimal input: one approved request response.
+  it('joins directly without a pairing code or approval wait when the server admits at once', async () => {
+    const api = service({ direct: true });
+    const { lines, value } = deps(createGuestShares(api.transport), 'y');
+    expect(await runReceived(['join', LINK], value)).toBe(0);
+    expect(lines.join('\n')).not.toMatch(/Pairing code|Waiting for/);
     expect(lines.at(-1)).toBe('Magi shared Anthropic with you. Choose it with /model in cindy.');
   });
 

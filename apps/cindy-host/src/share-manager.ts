@@ -13,6 +13,15 @@ export class ShareListRateLimitedError extends Error {
 
 const SHARE_LIST_MAX_COOLDOWN_MS = 5 * 60_000;
 const SHARE_LIST_DEFAULT_COOLDOWN_MS = 30_000;
+const ROSTER_TRUST_MS = 65_000;
+// A rate-limit cooldown must still leave one retry before the trusted roster ages out (upstream 6f5865abe4).
+const ROSTER_REFRESH_HEADROOM_MS = 15_000;
+const ROSTER_REFRESH_MIN_DELAY_MS = 5_000;
+// Direct-add servers admit guests without an owner request, so the first frame of a new member
+// may arrive before the 5s roster throttle allows a read. Bounded per member and globally.
+const UNKNOWN_MEMBER_REFRESH_PER_MEMBER_MS = 60_000;
+const UNKNOWN_MEMBER_REFRESH_MIN_INTERVAL_MS = 1_000;
+const UNKNOWN_MEMBER_TRACK_LIMIT = 256;
 
 export function createShareManager(options: {
   providerId: string; providerName: string; deviceId(): string | null; current(): boolean; enabled(): boolean;
@@ -28,6 +37,10 @@ export function createShareManager(options: {
   let inflight: Promise<void> | undefined;
   let mutationEpoch = 0;
   const known = new Set<string>();
+  const knownMembers = new Set<string>();
+  let membersBaseline = false;
+  const unknownSeen = new Map<string, number>();
+  let lastUnknownRefresh = -Infinity;
   const blocked = new Set<string>();
   const memberMatch = (shareId: string, memberId: string) => (peer: string) => {
     const value = parseProviderSharePeer(peer);
@@ -39,7 +52,7 @@ export function createShareManager(options: {
       return options.request(path, request.method === 'POST' ? request.body ?? {} : undefined);
     },
   });
-  const valid = () => options.current() && options.enabled() && fetched && performance.now() - refreshedAt < 65000;
+  const valid = () => options.current() && options.enabled() && fetched && performance.now() - refreshedAt < ROSTER_TRUST_MS;
   function access(peer: string) {
     const checked = checkProviderShareGuestAccess(peer, { running: true, current: valid(), selfDeviceId: options.deviceId(),
       shares, fetched, remoteControlEnabled: options.enabled(), memberReady: (shareId, memberId) => !blocked.has(`${shareId}:${memberId}`) && (!options.ledger || options.ledger.memberGenerationReady({ ownerScope: options.ownerScope!, ownerDeviceId: options.deviceId()!, shareId, memberId }, shares.find(share => share.shareId === shareId)!.members.find(member => member.memberId === memberId)!.joinedAt)),
@@ -55,6 +68,26 @@ export function createShareManager(options: {
       if (force || !(error instanceof ShareListRateLimitedError)) throw error;
     }
   }
+  /** Guest-frame admission: refreshes the roster, immediately for a member the snapshot has never listed. */
+  async function admit(peer: string) {
+    if (access(peer)) return;
+    const value = parseProviderSharePeer(peer);
+    if (value?.role !== 'guest') return refresh();
+    const key = `${value.shareId}:${value.memberId}`;
+    const listed = shares.some(share => share.shareId === value.shareId
+      && share.members.some(member => member.memberId === value.memberId));
+    const now = performance.now();
+    if (!fetched || listed || blocked.has(key)
+      || now - (unknownSeen.get(key) ?? -Infinity) < UNKNOWN_MEMBER_REFRESH_PER_MEMBER_MS
+      || now - lastUnknownRefresh < UNKNOWN_MEMBER_REFRESH_MIN_INTERVAL_MS) return refresh();
+    for (const [seen, at] of unknownSeen) {
+      if (unknownSeen.size < UNKNOWN_MEMBER_TRACK_LIMIT && now - at < UNKNOWN_MEMBER_REFRESH_PER_MEMBER_MS) break;
+      unknownSeen.delete(seen);
+    }
+    unknownSeen.delete(key); unknownSeen.set(key, now); lastUnknownRefresh = now;
+    try { await refreshOwned(true); }
+    catch (error) { if (!(error instanceof ShareListRateLimitedError)) throw error; }
+  }
   async function refreshOwned(force: boolean) {
     if (inflight) return inflight;
     const now = performance.now();
@@ -66,7 +99,12 @@ export function createShareManager(options: {
       const owned = await api.listOwned().catch(error => {
         if (error instanceof ShareListRateLimitedError) {
           const delay = error.retryAt === undefined ? SHARE_LIST_DEFAULT_COOLDOWN_MS : error.retryAt - Date.now();
-          listRetryAfter = performance.now() + Math.min(SHARE_LIST_MAX_COOLDOWN_MS, Math.max(5_000, delay));
+          let cooldown = Math.min(SHARE_LIST_MAX_COOLDOWN_MS, Math.max(5_000, delay));
+          const trustLeft = refreshedAt + ROSTER_TRUST_MS - performance.now();
+          if (fetched && trustLeft > 0) {
+            cooldown = Math.min(cooldown, Math.max(ROSTER_REFRESH_MIN_DELAY_MS, trustLeft - ROSTER_REFRESH_HEADROOM_MS));
+          }
+          listRetryAfter = performance.now() + cooldown;
         }
         throw error;
       });
@@ -120,6 +158,16 @@ export function createShareManager(options: {
         known.add(request.requestId);
         options.notify(`Provider share request: ${JSON.stringify({ requestId: request.requestId, name: request.displayName, expiresAt: request.expiresAt })}`);
       }
+      // Direct-add servers (f1398c6387) admit members without a request; tell the owner who joined.
+      for (const share of shares) for (const member of share.members) {
+        const key = `${share.shareId}:${member.memberId}:${member.joinedAt}`;
+        if (knownMembers.has(key)) continue;
+        knownMembers.add(key);
+        if (membersBaseline && member.status === 'active') {
+          options.notify(`Provider share member joined: ${JSON.stringify({ memberId: member.memberId, name: member.displayName, joinedAt: member.joinedAt })}`);
+        }
+      }
+      membersBaseline = true;
     })().finally(() => { inflight = undefined; });
     return inflight;
   }
@@ -139,7 +187,10 @@ export function createShareManager(options: {
         deviceName: PROVIDER_SHARE_NEUTRAL_DEVICE_NAME, identityCard: identity.card });
       return { url: buildProviderShareLink(link.invitation, options.server), expiresAt: link.expiresAt };
     }
-    if (command.action === 'approve' || command.action === 'reject') {
+    if (command.action === 'revoke-link') {
+      // Unused links admit directly on new servers; revoking stays available while serving is disabled.
+      mutationEpoch++; await api.revokeLink(command.id!); mutationEpoch++;
+    } else if (command.action === 'approve' || command.action === 'reject') {
       const request = shares.flatMap(share => share.requests).find(item => item.requestId === command.id);
       if (!request || Date.parse(request.expiresAt) <= Date.now()) throw new Error('Request unavailable');
       if (command.action === 'approve') {
@@ -165,7 +216,7 @@ export function createShareManager(options: {
     await refresh(true);
     return { ok: true };
   }
-  return { access, refresh, execute, async usage(peer: string) {
+  return { access, refresh, admit, execute, async usage(peer: string) {
     const grant = access(peer);
     const share = grant && shares.find(s => s.shareId === grant.shareId);
     if (!grant || !share || !options.ledger) throw new Error('Share usage unavailable');

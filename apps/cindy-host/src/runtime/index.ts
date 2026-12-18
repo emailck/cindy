@@ -256,7 +256,7 @@ export async function createCliHost(context: HostCommandContext, options: CliHos
     if (!frame.src || !frame.id || !current()) return;
     if (isScopedPeer(frame.src)) {
       if (parseProviderSharePeer(frame.src)?.role !== 'guest' || !shareManager) return;
-      if (!shareManager.access(frame.src)) await shareManager.refresh();
+      await shareManager.admit(frame.src);
       if (authorized(frame.src) && !guestGrants.has(frame.src)) guestGrants.set(frame.src, {});
     }
     if (frame.kind === 'link-open') {

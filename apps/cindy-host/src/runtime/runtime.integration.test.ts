@@ -180,18 +180,21 @@ describe('Node provider host', () => {
     } finally { await h.host.stop(); }
   });
 
-  // 994e9d540b, integration with fake HTTP and relay: a single roster 429 must
-  // suppress both refresh sources and still let the already-trusted roster expire.
+  // 994e9d540b, integration with fake HTTP and relay: a roster 429 must suppress both refresh
+  // sources and still let the already-trusted roster expire. 6f5865abe4 caps the cooldown so one
+  // retry lands before the 65s trust ends; a retry that is still limited never extends the roster.
   it.each(['seconds', 'date'] as const)('honors a %s Retry-After without extending the roster or replaying writes', async header => {
     const [shareId, memberId, stranger] = Array.from({ length: 3 }, () => randomUUID());
     const joinedAt = new Date().toISOString();
     const roster = { shares: [{ shareId, providerId: 'anthropic', providerLabel: 'Test', hostDeviceId: 'host',
       createdAt: joinedAt, requests: [], members: [{ memberId, displayName: 'Guest', avatarUrl: null, region: 'global', joinedAt, status: 'active' }] }] };
-    let reads = 0;
+    let reads = 0; let limited = true;
+    const readAt: number[] = [];
     const posts = vi.fn();
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init: RequestInit) => {
       if (init.method === 'POST') { posts(); return new Response(null, { status: header === 'seconds' ? 429 : 500 }); }
-      if (++reads === 2) {
+      readAt.push(Date.now());
+      if (++reads >= 2 && limited) {
         const value = header === 'seconds' ? '90' : new Date(Date.now() + 90_000).toUTCString();
         return new Response(null, { status: 429, headers: { 'Retry-After': value } });
       }
@@ -222,10 +225,13 @@ describe('Node provider host', () => {
       await expect(h.execute({ action: 'pause', id: memberId })).rejects.toThrow('rate limited');
       expect(posts).not.toHaveBeenCalled();
       await advance(58);
+      expect(readAt.length).toBeGreaterThan(2);
+      expect(readAt[2] - readAt[0]).toBeLessThan(65_000);
       expect(await guest('expired')).toMatchObject({ ok: false, error: { code: 'ACCESS_REVOKED' } });
-      expect(reads).toBe(2);
-      await advance(26);
-      expect(reads).toBe(3);
+      limited = false;
+      const limitedReads = reads;
+      await advance(95);
+      expect(reads).toBeGreaterThan(limitedReads);
       await guest('recovered');
       await vi.waitFor(() => expect(socket.result('recovered')).toMatchObject({ ok: true }));
       await expect(h.execute({ action: 'pause', id: memberId })).rejects.toThrow();
@@ -369,8 +375,9 @@ describe('Node provider host', () => {
       await refreshed;
       open(reconnected, 'new-link');
       inbound(reconnected, 'invoke', 'new-reply', list);
-      await vi.advanceTimersByTimeAsync(0);
-      expect(reconnected.result('new-reply')).toBeDefined();
+      // An unlisted member's first frame now waits for one roster read (direct-add admission),
+      // which includes the generation cleanup's real file I/O.
+      await vi.waitFor(() => expect(reconnected.result('new-reply')).toBeDefined());
       expect(reconnected.result('old-reply')).toBeUndefined();
       if (action === 'remove') await expect(stat(home)).rejects.toMatchObject({ code: 'ENOENT' });
       else expect(await readFile(path.join(home, 'history'), 'utf8')).toBe('old guest history');

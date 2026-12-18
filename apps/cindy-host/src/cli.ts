@@ -47,9 +47,10 @@ Commands:
   serve                             Run the authenticated provider in foreground
   share usage [on|off]             Inspect or change guest usage-history visibility
   share quota [on|off]             Inspect subscription quota or allow guests to view it
-  share link|list                   Manage shares through the running host
-  share approve REQUEST_ID CODE     Approve after checking identity and pairing code
-  share reject REQUEST_ID           Reject a pending request
+  share link|list                   Manage shares through the running host; list shows unused links
+  share revoke-link LINK_ID         Revoke an unused link (new servers admit anyone holding it)
+  share approve REQUEST_ID CODE     Approve after checking identity and pairing code (older servers)
+  share reject REQUEST_ID           Reject a pending request (older servers)
   share pause|resume|remove MEMBER  Change an existing share
 
 Configuration keys: remoteAccessEnabled (true|false), permissionMode (full-access), deviceName,

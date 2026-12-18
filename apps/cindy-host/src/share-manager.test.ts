@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { providerShareGuestPeer, type ProviderShareOwned } from '@cindy/device-link';
-import { createShareManager } from './share-manager';
+import { createShareManager, ShareListRateLimitedError } from './share-manager';
+import { parseShareCommand } from './share-control';
 
 // Unit: production management/admission against fake authoritative REST responses.
 // Existing host tests cover only owner peers. Minimal regressions are an unapproved
@@ -13,21 +14,26 @@ function fixture() {
   const person = { displayName: 'Test user', avatarUrl: null, region: 'global' as const };
   let shares: ProviderShareOwned[] = [{ shareId, providerId: 'cli-codex', providerLabel: 'Codex API', hostDeviceId: 'host', createdAt: new Date().toISOString(), members: [],
     requests: [{ ...person, requestId, pairingCode: '1234', createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 300000).toISOString() }] }];
-  let current = true; let enabled = true;
+  let current = true; let enabled = true; let limited = false;
   const notify = vi.fn();
   const revoke = vi.fn(async () => {});
   const request = vi.fn(async (url: string) => {
+    if (url.endsWith('/revoke')) return { linkId: url.split('/').at(-2), status: 'withdrawn' };
     if (url.endsWith('/approve')) { shares[0].members = [{ ...person, memberId, status: 'active', joinedAt: new Date().toISOString() }]; shares[0].requests = []; return { shareId, memberId }; }
     if (url.endsWith('/pause')) { shares[0].members[0].status = 'paused'; return { memberId, status: 'paused' }; }
     if (url.endsWith('/remove')) { shares[0].members = []; return { memberId, status: 'removed' }; }
     if (url.endsWith('/identity-card')) return { card: 'invalid-fake-card' };
     if (url.endsWith('/links')) return { shareId, invitation: 'a'.repeat(43), expiresAt: new Date(Date.now() + 300000).toISOString() };
+    if (limited) throw new ShareListRateLimitedError(Date.now() + 300000);
     return structuredClone({ shares });
   });
+  // Direct-add servers (f1398c6387) admit the guest without an owner request.
+  const join = () => { shares[0].members = [{ ...person, memberId, status: 'active', joinedAt: new Date().toISOString() }]; shares[0].requests = []; };
   const manager = createShareManager({ providerId: 'cli-codex', providerName: 'Codex API', deviceId: () => 'host', current: () => current,
     enabled: () => enabled, server: 'https://device-link.cindy.app', notify, revoke, request });
   const peer = providerShareGuestPeer(shareId, memberId, 'guest-device');
-  return { manager, request, revoke, notify, peer, requestId, memberId, setCurrent: () => { current = false; }, disable: () => { enabled = false; }, foreign: () => { shares[0].hostDeviceId = 'other-host'; } };
+  return { manager, request, revoke, notify, peer, requestId, memberId, join, limit: (value: boolean) => { limited = value; },
+    setCurrent: () => { current = false; }, disable: () => { enabled = false; }, foreign: () => { shares[0].hostDeviceId = 'other-host'; } };
 }
 
 describe('CLI provider share management', () => {
@@ -164,5 +170,55 @@ describe('CLI provider share management', () => {
     expect(url.hash).toBe('#' + 'a'.repeat(43));
     expect(url.pathname).not.toContain('a'.repeat(43));
     expect(h.request.mock.calls.some(([url]) => url.endsWith('/identity-card'))).toBe(true);
+  });
+  // f1398c6387: new servers admit link holders directly, so no request reaches the owner and the
+  // first guest frame can land inside the 5s roster throttle. Previously the frame was dropped
+  // until the next read and the owner was never told. Unit; minimal input: one server-side join.
+  it('admits a directly added member on its first frame and tells the owner who joined', async () => {
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const h = fixture();
+      await h.manager.refresh();
+      h.notify.mockClear();
+      h.join();
+      monotonic.mockReturnValue(1_000);
+      await h.manager.admit(h.peer);
+      expect(h.manager.access(h.peer)?.providerId).toBe('cli-codex');
+      expect(h.notify).toHaveBeenCalledOnce();
+      const message = JSON.parse(h.notify.mock.calls[0][0].slice('Provider share member joined: '.length));
+      expect(message).toMatchObject({ memberId: h.memberId, name: 'Test user' });
+      expect(message).not.toHaveProperty('region');
+      await h.manager.refresh(true);
+      expect(h.notify).toHaveBeenCalledOnce();
+    } finally { vi.restoreAllMocks(); }
+  });
+  // 6f5865abe4: a long Retry-After must not outlive the 65s roster trust, or every guest is refused
+  // until the cooldown ends. Previously the 300s cooldown blocked the retry. Unit; minimal input:
+  // one 429 with a 300s Retry-After shortly after a good read.
+  it('keeps one roster retry inside the trust window when the list is rate limited', async () => {
+    const monotonic = vi.spyOn(performance, 'now').mockReturnValue(0);
+    try {
+      const h = fixture();
+      h.join();
+      await h.manager.refresh();
+      monotonic.mockReturnValue(10_000);
+      h.limit(true);
+      await expect(h.manager.refresh(true)).rejects.toThrow('rate limited');
+      h.limit(false);
+      monotonic.mockReturnValue(50_001);
+      await h.manager.refresh();
+      monotonic.mockReturnValue(70_000);
+      expect(h.manager.access(h.peer)).not.toBeNull();
+    } finally { vi.restoreAllMocks(); }
+  });
+  // f1398c6387: an unused link now admits anyone holding it for 24h; the owner needs to revoke it
+  // before use. Unit; covers the socket command parser and the REST call it produces.
+  it('revokes an unused link by its digest even while serving is disabled', async () => {
+    const h = fixture();
+    const digest = 'c'.repeat(64);
+    expect(() => parseShareCommand(['revoke-link', 'not-a-digest'])).toThrow();
+    h.disable();
+    await expect(h.manager.execute(parseShareCommand(['revoke-link', digest]))).resolves.toEqual({ ok: true });
+    expect(h.request.mock.calls.some(([url]) => url.endsWith(`/links/${digest}/revoke`))).toBe(true);
   });
 });
