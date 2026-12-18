@@ -47,13 +47,17 @@ const MAX_STDERR_LOG_CHARS = 2_000;
  * turn/start · turn/steer 里含孤立代理项时，Codex 丢弃该请求，调用方只能等超时(上游
  * 301dbe509e)。发送前拒绝，错误只报字段类别和偏移，不带字段名或内容。
  */
+// With the u flag a valid surrogate pair is one code point, so this matches only lone surrogates
+// (same test as String#isWellFormed, which the CLI packages' TypeScript lib does not declare).
+const LONE_SURROGATE_RE = /[\uD800-\uDFFF]/u;
+
 function validateTurnEncoding(method: string) {
   return (key: string, value: unknown) => {
-    const invalidKey = !key.isWellFormed();
+    const invalidKey = LONE_SURROGATE_RE.test(key);
     const text = invalidKey ? key : value;
-    if (typeof text === 'string' && !text.isWellFormed()) {
+    if (typeof text === 'string' && LONE_SURROGATE_RE.test(text)) {
       const field = invalidKey ? 'field name' : key === 'text' ? 'text' : 'params';
-      const offset = text.search(/[\uD800-\uDFFF]/u);
+      const offset = text.search(LONE_SURROGATE_RE);
       throw new TypeError(`Codex ${method}: invalid Unicode in ${field} at UTF-16 offset ${offset}`);
     }
     return value;
