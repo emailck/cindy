@@ -3,13 +3,12 @@
  *
  * Lifecycle:
  *   - 构造时同步 spawn 子进程 (跟原版 spawnProcess 一致)
- *   - readline on('line') → fan-out 给 onLine handlers
+ *   - stdout 按 '\n' 分帧(去掉行尾 '\r') → fan-out 给 onLine handlers
  *   - stderr → 整行 normalize 后 fan-out 给 onStderr handlers
  *   - child.on('close')（输出已排空）或我们调 close() → 触发 onClose, 之后 writeLine 都 reject
  */
 
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
-import { createInterface, type Interface } from 'node:readline';
 import type {
   CloseHandler,
   LineHandler,
@@ -96,22 +95,39 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
     }
   }
 
-  // stdout NDJSON 增量解析: readline 处理 \r\n / \n / EOF, 单行触发 callback。
+  // stdout NDJSON 增量解析: 只按 '\n' 分帧(去掉行尾 '\r')，EOF 时交出最后一段。
+  // 不用 readline: 它把 U+2028/U+2029 也当换行，历史文本含这两个字符时一条 JSON 会被
+  // 拆成两半，thread/resume 只能等超时(上游 f2c6a2cd1a)。
   child.stdout.setEncoding('utf8');
-  child.stdout.on('data', () => { sawStdout = true; });
-  const rl: Interface = createInterface({
-    input: child.stdout,
-    crlfDelay: Infinity,
-  });
-  rl.on('line', (line) => {
-    // 关闭协议后继续排空 stdout，避免退出收尾写满 pipe。
+  let stdoutBuffer = '';
+  const emitStdoutLine = (line: string): void => {
     if (closed) return;
     if (!lineHandlerArmed) {
       lineBuffer.push(line);
       return;
     }
     for (const cb of lineHandlers) cb(line);
-  });
+  };
+  const onStdoutData = (chunk: string): void => {
+    sawStdout = true;
+    // 关闭协议后继续排空 stdout，避免退出收尾写满 pipe。
+    if (closed) return;
+    let start = 0;
+    for (let end = chunk.indexOf('\n'); end !== -1; end = chunk.indexOf('\n', start)) {
+      const line = stdoutBuffer + chunk.slice(start, end);
+      stdoutBuffer = '';
+      emitStdoutLine(line.endsWith('\r') ? line.slice(0, -1) : line);
+      if (closed) return;
+      start = end + 1;
+    }
+    stdoutBuffer += chunk.slice(start);
+  };
+  const onStdoutEnd = (): void => {
+    if (stdoutBuffer) emitStdoutLine(stdoutBuffer);
+    stdoutBuffer = '';
+  };
+  child.stdout.on('data', onStdoutData);
+  child.stdout.once('end', onStdoutEnd);
 
   // stderr 不参与任务/认证协议；仅识别本机原生启动失败，且必须再有自然退出证据。
   // 其它内容仍按诊断行 fan-out，client 层做 ANSI 剥除/分级。
@@ -139,6 +155,7 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
     if (closed) return;
     closed = true;
     lineBuffer.length = 0;
+    stdoutBuffer = '';
     for (const cb of closeHandlers) {
       try { cb({ reason }); } catch { /* handler should not throw */ }
     }
@@ -152,7 +169,8 @@ export function createStdioTransport(opts: StdioTransportOptions): Transport {
     stderrBuffer = '';
     nativeSqliteInitializationFailed = drained && exited && exitCode === 1 && exitSignal === null
       && !closed && !sawStdout && sqliteInitializationError;
-    try { rl.close(); } catch { /* already closed */ }
+    child.stdout.off('data', onStdoutData);
+    child.stdout.off('end', onStdoutEnd);
     fireClose(reason);
   };
 

@@ -666,12 +666,14 @@ describe('Codex device-hosted guest sessions', () => {
       timeoutMs?: number;
       extendWhileProgress?: { lastProgressAt(): number | null; idleMs: number; maxMs: number; describe?(): string };
     } | undefined;
+    // Upstream c4422171f7: one Device Link invoke may retry for up to 30s, so a 30s idle window cut
+    // turn/start on slow links; hosted thread RPCs now wait 60s of silence (still capped at 5 min).
     const thread = optionsOf(resume ? Method.ThreadResume : Method.ThreadStart);
-    expect(thread).toMatchObject({ timeoutMs: 60_000, extendWhileProgress: { idleMs: 30_000, maxMs: 300_000 } });
+    expect(thread).toMatchObject({ timeoutMs: 60_000, extendWhileProgress: { idleMs: 60_000, maxMs: 300_000 } });
     expect(thread?.extendWhileProgress?.lastProgressAt()).toBe(1_234);
     expect(thread?.extendWhileProgress?.describe?.()).toContain('execution environment answered 3/4 requests');
     await handle.send({ type: 'user', content: 'hi' });
-    expect(optionsOf(Method.TurnStart)).toMatchObject({ timeoutMs: 60_000, extendWhileProgress: { idleMs: 30_000 } });
+    expect(optionsOf(Method.TurnStart)).toMatchObject({ timeoutMs: 60_000, extendWhileProgress: { idleMs: 60_000 } });
     await handle.close();
   });
 
@@ -691,12 +693,12 @@ describe('Codex device-hosted guest sessions', () => {
     const replacementCall = fixture.request.mock.calls
       .filter(([method]) => method === Method.ThreadStart)[1] as unknown as [string, unknown, unknown] | undefined;
     const replacement = replacementCall?.[2] as Record<string, unknown> | undefined;
-    // 内层 host.request = 外层接受期限(60s 基准 / 30s 静默 / 5min 封顶，见
+    // 内层 host.request = 外层接受期限(60s 基准 / 60s 静默 / 5min 封顶，见
     // criticalThreadRpcOptions)+ 5min 晚到响应窗口：接受期限收口后内层还要能收到
     // 晚到响应跑 onLateResolve 清理，不能两层同上限(#5772 review)。
     expect(replacement).toMatchObject({
       timeoutMs: 360_000,
-      extendWhileProgress: { idleMs: 330_000, maxMs: 600_000 },
+      extendWhileProgress: { idleMs: 360_000, maxMs: 600_000 },
     });
     const progress = replacement?.extendWhileProgress as {
       lastProgressAt(): number | null;
@@ -743,9 +745,9 @@ describe('Codex device-hosted guest sessions', () => {
       // 基准 60s 到点时链路仍有往来：接受期限顺延，不收口。
       expect(sendSettled).toBe(false);
       activityAt = Date.now() + 10_000;
-      await vi.advanceTimersByTimeAsync(40_000);
-      // 往来停满 30s 才按超时收口(实际等了 100s，超过 60s 基准)。
-      await expect(sendPromise).rejects.toThrow(/did not acknowledge within 100000ms/);
+      await vi.advanceTimersByTimeAsync(70_000);
+      // 往来停满 60s 才按超时收口(实际等了 130s，超过 60s 基准)。
+      await expect(sendPromise).rejects.toThrow(/did not acknowledge within 130000ms/);
       expect(fixture.request.mock.calls.filter(
         ([method]) => method === Method.ThreadStart,
       )).toHaveLength(2);

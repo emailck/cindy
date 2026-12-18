@@ -996,9 +996,10 @@ const CODEX_BROWSER_USE_READINESS_PROBE_ATTEMPTS = 2;
 // 可能实际已建 thread/turn — 迟到事件按 stale turn 丢弃, 不影响 UI 复位。
 const CRITICAL_THREAD_RPC_TIMEOUT_MS = 60_000;
 // 设备托管会话(项目在另一台电脑)的上述 RPC 在任务隧道还有往来时顺延(#5764): 线程启动经设备
-// 互联逐个读项目说明与 Skill, 实测约 35 轮串行往返, 慢链路下合法地超过 60s。隧道连续 30s 没有
-// 往来、或从发出起等满 5 分钟, 仍按超时收口(错误里带链路计数)。
-const HOSTED_THREAD_RPC_IDLE_MS = 30_000;
+// 互联逐个读项目说明与 Skill, 实测约 35 轮串行往返, 慢链路下合法地超过 60s。隧道连续 60s 没有
+// 往来、或从发出起等满 5 分钟, 仍按超时收口(错误里带链路计数)。60s 高于单次 Device Link invoke
+// 的 30s 超时, 一次慢链路重试不再直接打断 turn/start(上游 c4422171f7)。
+const HOSTED_THREAD_RPC_IDLE_MS = 60_000;
 const HOSTED_THREAD_RPC_MAX_MS = 5 * 60_000;
 // 设备托管：执行环境已断开时，下一轮开始前查询它状态的上限(只在隧道上已没有执行环境连接时查)。
 const HOSTED_ENVIRONMENT_STATUS_TIMEOUT_MS = 10_000;

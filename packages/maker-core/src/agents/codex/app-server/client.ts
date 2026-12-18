@@ -43,6 +43,23 @@ import type { Transport } from './transport.js';
 const DEFAULT_MAX_LINE_BYTES = 16 * 1024 * 1024;
 const MAX_STDERR_LOG_CHARS = 2_000;
 
+/**
+ * turn/start · turn/steer 里含孤立代理项时，Codex 丢弃该请求，调用方只能等超时(上游
+ * 301dbe509e)。发送前拒绝，错误只报字段类别和偏移，不带字段名或内容。
+ */
+function validateTurnEncoding(method: string) {
+  return (key: string, value: unknown) => {
+    const invalidKey = !key.isWellFormed();
+    const text = invalidKey ? key : value;
+    if (typeof text === 'string' && !text.isWellFormed()) {
+      const field = invalidKey ? 'field name' : key === 'text' ? 'text' : 'params';
+      const offset = text.search(/[\uD800-\uDFFF]/u);
+      throw new TypeError(`Codex ${method}: invalid Unicode in ${field} at UTF-16 offset ${offset}`);
+    }
+    return value;
+  };
+}
+
 export class AppServerRequestTimeoutError extends Error {
   constructor(
     public readonly method: string,
@@ -443,7 +460,13 @@ export class AppServerClient {
     }
     const transport = this.transport;
     const id = this.nextId++;
-    const payload = JSON.stringify({ id, method, params });
+    let payload: string;
+    try {
+      const validate = method === Method.TurnStart || method === Method.TurnSteer ? validateTurnEncoding(method) : undefined;
+      payload = JSON.stringify({ id, method, params }, validate);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     let credentialGeneration: string | null | undefined;
     try {
       credentialGeneration = this.captureCredentialGeneration?.();
@@ -555,12 +578,10 @@ export class AppServerClient {
     let msg: IncomingMessage;
     try {
       msg = JSON.parse(line) as IncomingMessage;
-    } catch (e) {
+    } catch {
       // 非法 JSON: 单行错误不杀 session (server 可能偶尔吐 banner), warn 跳过。
-      this.logger.warn('invalid JSON line', {
-        message: (e as Error).message,
-        preview: line.slice(0, 200),
-      });
+      // 只记长度：行内容可能是任务/受邀者的对话片段(上游 f2c6a2cd1a)。
+      this.logger.warn('invalid JSON line', { length: line.length });
       return;
     }
 
@@ -589,7 +610,7 @@ export class AppServerClient {
       void this.dispatchNotification(msg.method, (msg as { params?: unknown }).params);
       return;
     }
-    this.logger.warn('unrecognized incoming message', { preview: line.slice(0, 200) });
+    this.logger.warn('unrecognized incoming message', { length: line.length });
   }
 
   private handleStderrLine(line: string): void {
