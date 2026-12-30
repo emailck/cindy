@@ -5,6 +5,9 @@ export interface RuntimeNetwork { id: string; subnet: string; proxy: RuntimeProx
 /** `network` is set when the instance uses a forced-egress network instead of proxy variables. */
 export interface RuntimeInstance { id: string; engine: Engine; network?: RuntimeNetwork }
 export interface AccountIdentity { displayName?: string; email?: string; loginMethod?: 'cindy' | 'chatgpt' | 'claude' | 'api-key'; plan?: string; organization?: string }
+/** Most recent known identity of one login slot; survives expiry, sign-out and a new login attempt. */
+export interface LastAccount extends AccountIdentity { seenAt: string }
+export interface LastAccounts { cindy: LastAccount | null; provider: LastAccount | null }
 export interface RuntimeInspection {
   state: 'stopped' | 'running' | 'missing';
   authentication?: { cindy: 'stored' | 'missing' | 'unknown'; provider: 'authenticated' | 'missing' | 'unknown' };

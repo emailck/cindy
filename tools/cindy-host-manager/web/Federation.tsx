@@ -1,5 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Api, ApiError, type HostInfo, type Instance } from "./api";
+import { accountName, lastAccountText, signedIn } from "./accounts";
+import {
+  Api,
+  ApiError,
+  type CachedInstance,
+  type HostInfo,
+  type Instance,
+} from "./api";
 import { errorText, type Key } from "./i18n";
 
 interface Node {
@@ -7,6 +14,8 @@ interface Node {
   name: string;
   online: boolean;
   lastSeen: string | null;
+  /** Last synced copy; the central sends it only while the node is offline. */
+  inventory?: { syncedAt: string; instances: CachedInstance[] };
 }
 interface Enrollment {
   node: Node;
@@ -261,7 +270,69 @@ function machineFromHash(): string {
 }
 const overviewUrl = () => location.pathname + location.search;
 
-/** The central owns only node metadata. Account/settings pages remain node-bound. */
+/** Read-only copy of an offline node's instances and accounts. */
+function CachedInventoryTable({
+  inventory,
+  t,
+}: {
+  inventory: NonNullable<Node["inventory"]>;
+  t: T;
+}) {
+  const account = (item: CachedInstance, kind: "cindy" | "provider") => {
+    const state = item.authentication?.[kind];
+    return signedIn(item, kind) ? (
+      <span>{accountName(item.accounts?.[kind]) ?? t("accountUnavailable")}</span>
+    ) : (
+      <>
+        <span className="muted">
+          {t(state === "missing" ? "authMissing" : "unknown")}
+        </span>
+        <div className="cell-sub">{lastAccountText(item, kind, t)}</div>
+      </>
+    );
+  };
+  return (
+    <section className="cached-inventory" aria-label={t("cachedInstances")}>
+      <h2>{t("cachedInstances")}</h2>
+      <p className="faint">
+        {fill(t("cachedAt"), {
+          time: new Date(inventory.syncedAt).toLocaleString(),
+        })}
+      </p>
+      {inventory.instances.length ? (
+        <table className="node-table static">
+          <thead>
+            <tr>
+              <th>{t("name")}</th>
+              <th>{t("cachedState")}</th>
+              <th>{t("cindy")}</th>
+              <th>{t("provider")}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {inventory.instances.map((item) => (
+              <tr key={item.id}>
+                <td>
+                  {item.name}
+                  <div className="cell-sub">
+                    {item.engine === "codex" ? "Codex" : "Claude Code"}
+                  </div>
+                </td>
+                <td>{t(item.state)}</td>
+                <td>{account(item, "cindy")}</td>
+                <td>{account(item, "provider")}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="faint">{t("empty")}</p>
+      )}
+    </section>
+  );
+}
+
+/** The central keeps node metadata and a display copy of accounts; management stays node-bound. */
 export function Federation({
   api,
   t,
@@ -687,6 +758,9 @@ export function Federation({
               </p>
             </div>
           )}
+          {!node.online && node.inventory && (
+            <CachedInventoryTable inventory={node.inventory} t={t} />
+          )}
         </div>
         {node.online && binding?.id === node.id && (
           <div className="node-manager" key={node.id}>
@@ -936,10 +1010,14 @@ export function Federation({
                         <button
                           type="button"
                           className="sm"
-                          disabled={!value.online}
+                          disabled={!value.online && !value.inventory}
                           onClick={() => choose(value.id)}
                         >
-                          {t("manageMachine")}
+                          {t(
+                            !value.online && value.inventory
+                              ? "viewCached"
+                              : "manageMachine",
+                          )}
                           <Icon name="chevron" size={14} />
                         </button>
                       </div>

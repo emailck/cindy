@@ -17,6 +17,14 @@ export function sanitizeAccount(value: unknown, method?: AccountIdentity['loginM
   if (typeof loginMethod === 'string' && methods.has(loginMethod)) result.loginMethod = loginMethod as AccountIdentity['loginMethod'];
   return Object.keys(result).length ? result : null;
 }
+/** Projection saved by managers: name, email, method and plan. API Key logins keep only the method. */
+export function savedAccount(value: unknown): AccountIdentity | null {
+  const account = sanitizeAccount(value);
+  if (!account) return null;
+  if (account.loginMethod === 'api-key') return { loginMethod: 'api-key' };
+  const { organization: _organization, ...saved } = account;
+  return Object.keys(saved).length ? saved : null;
+}
 
 // Executed inside the managed container: only this allowlisted projection crosses its stdout.
 // Native app-server owns auth loading; no credential file access or JWT decoding in the manager.

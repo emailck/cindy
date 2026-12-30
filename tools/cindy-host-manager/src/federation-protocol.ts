@@ -1,9 +1,20 @@
 import { createHash } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { ApiError } from './service.js';
+import type { AccountIdentity, Engine, LastAccounts, RuntimeInspection } from './runtime-types.js';
 export const FEDERATION_VERSION = 1;
 export const LEASE_MS = 30_000;
-export interface FederationNode { id: string; name: string; online: boolean; lastSeen: string | null }
+/** Allowlisted copy of one instance kept by the central; no credentials, proxy or network settings. */
+export interface CachedInstance {
+    id: string; name: string; engine: Engine; state: string;
+    authentication?: RuntimeInspection['authentication'];
+    accounts?: { cindy: AccountIdentity | null; provider: AccountIdentity | null };
+    accountsCheckedAt?: string;
+    lastAccounts?: LastAccounts;
+}
+export interface CachedInventory { syncedAt: string; instances: CachedInstance[] }
+/** `inventory` is the last synced copy and is returned only while the machine is offline. */
+export interface FederationNode { id: string; name: string; online: boolean; lastSeen: string | null; inventory?: CachedInventory }
 export interface RpcResult { status: number; body: unknown }
 export type Frame = Record<string, any>;
 export function hash(value: string) { return createHash('sha256').update(value).digest('hex'); }

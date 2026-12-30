@@ -46,7 +46,8 @@ class FakeRuntime implements DockerRuntime {
     checks = 0;
     checkGate?: Promise<void>;
     accounts?: RuntimeInspection['accounts'];
-    async check(instance: RuntimeInstance) { this.checks++; await this.checkGate; return { ...await this.inspect(instance), authentication: { cindy: 'stored' as const, provider: 'authenticated' as const }, ...(this.accounts ? { accounts: this.accounts } : {}) }; }
+    authentication: NonNullable<RuntimeInspection['authentication']> = { cindy: 'stored', provider: 'authenticated' };
+    async check(instance: RuntimeInstance) { this.checks++; await this.checkGate; return { ...await this.inspect(instance), authentication: this.authentication, ...(this.accounts ? { accounts: this.accounts } : {}) }; }
     async share() { return { shares: { requests: [], members: [] }, usage: {} }; }
     probes: { kind: ProbeKind; proxy?: RuntimeProxy | null }[] = [];
     probeGate?: Promise<void>;
@@ -464,11 +465,11 @@ describe('host manager production HTTP and login security', () => {
         expect((await f.call('POST', '/api/host/egress', undefined, h)).body.egressChecking).toBe(true);
         expect(f.runtime.proxies).toEqual([null, null]);
     });
-    // Rule (saved login summaries): only method and plan are kept, a login clears
-    // them, and background re-checks run one running instance at a time and drop a
+    // Rule (saved login summaries): name, email, method and plan are kept encrypted, never the
+    // organization; a login clears the summary but not the last known account, and background re-checks run one running instance at a time and drop a
     // result that raced a user operation. Minimal input: two instances, synthetic
     // identities with names/emails, fake clock values passed to refreshDueAccount.
-    it('saves only login method and plan and re-checks one running instance at a time', async () => {
+    it('saves login identities, keeps the last known account and re-checks one running instance at a time', async () => {
         const f = await fixture();
         const h = await f.signIn();
         const a = await f.create(h), b = await f.create(h);
@@ -479,12 +480,15 @@ describe('host manager production HTTP and login security', () => {
         expect((await f.call('POST', `/api/instances/${a}/actions`, { action: 'check' }, h)).status).toBe(200);
         const listed = async (id: string) => (await f.call('GET', '/api/instances', undefined, h)).body.instances.find((item: any) => item.id === id);
         const saved = await listed(a);
-        expect(saved.accounts).toEqual({ cindy: { loginMethod: 'cindy', plan: 'Pro' }, provider: { loginMethod: 'chatgpt', plan: 'Plus' } });
+        expect(saved.accounts).toEqual({ cindy: { displayName: 'Synthetic Owner', email: 'owner@example.test', loginMethod: 'cindy', plan: 'Pro' },
+            provider: { displayName: 'provider@example.test', email: 'provider@example.test', loginMethod: 'chatgpt', plan: 'Plus' } });
         expect(saved.authentication).toEqual({ cindy: 'stored', provider: 'authenticated' });
         expect(typeof saved.accountsCheckedAt).toBe('string');
-        expect(JSON.stringify(f.store.secret(`account-summary:${a}`))).not.toMatch(/example\.test|Synthetic/);
+        expect(JSON.stringify(f.store.secret(`account-summary:${a}`))).not.toContain('Synthetic org');
+        for (const key of ['account-summary', 'last-accounts']) expect(f.store.get(`${key}:${a}`)).not.toMatch(/example\.test|Synthetic/);
         expect((await f.call('POST', `/api/instances/${a}/login`, { target: 'provider' }, h)).status).toBe(201);
         expect((await listed(a)).accountsCheckedAt).toBeUndefined();
+        expect((await listed(a)).lastAccounts.provider).toMatchObject({ email: 'provider@example.test', seenAt: saved.accountsCheckedAt });
 
         f.runtime.states.set(b, 'running');
         const now = Date.now(), checks = f.runtime.checks;
@@ -504,6 +508,17 @@ describe('host manager production HTTP and login security', () => {
         release();
         expect(await pending).toBeUndefined();
         expect((await listed(b)).accountsCheckedAt).toBe(checkedAt);
+        // Expired provider login: the check reports no identity; the last known one must survive.
+        // An API Key login then replaces it with the method only.
+        f.runtime.checkGate = undefined;
+        f.runtime.authentication = { cindy: 'stored', provider: 'missing' };
+        f.runtime.accounts = { cindy: null, provider: null };
+        const expired = (await f.call('POST', `/api/instances/${b}/actions`, { action: 'check' }, h)).body.instance;
+        expect(expired).toMatchObject({ authentication: { provider: 'missing' }, accounts: { provider: null },
+            lastAccounts: { cindy: { displayName: 'Synthetic Owner' }, provider: { email: 'provider@example.test', seenAt: checkedAt } } });
+        f.runtime.accounts = { cindy: null, provider: { loginMethod: 'api-key', displayName: 'synthetic-masked-key', plan: 'key-plan' } };
+        await f.call('POST', `/api/instances/${b}/actions`, { action: 'check' }, h);
+        expect((await listed(b)).lastAccounts.provider).toEqual({ loginMethod: 'api-key', seenAt: expect.any(String) });
     });
     it('contains static paths and sets security headers', async () => {
         const f = await fixture(), html = await f.call('GET', '/');

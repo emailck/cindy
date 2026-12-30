@@ -881,6 +881,11 @@ label {
   margin: 0;
 }
 
+.last-account {
+  margin: 6px 0 0;
+  overflow-wrap: anywhere;
+}
+
 .login-bar-card {
   display: flex;
   align-items: flex-end;
@@ -1798,6 +1803,19 @@ th {
 }
 .node-table tbody tr:hover {
   background: var(--surface-hover);
+}
+.node-table.static tbody tr {
+  cursor: default;
+}
+.node-table.static tbody tr:hover {
+  background: none;
+}
+.node-table.static td {
+  overflow-wrap: anywhere;
+}
+.cached-inventory h2 {
+  margin: 0;
+  font-size: 15px;
 }
 .link-button {
   min-height: 0;

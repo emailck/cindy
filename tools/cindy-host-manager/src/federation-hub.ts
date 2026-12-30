@@ -2,11 +2,42 @@ import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { WebSocket } from 'ws';
 import { Store } from './store.js';
 import { ApiError, text } from './service.js';
-import { FEDERATION_VERSION, LEASE_MS, hash, identifier, parse, send, type FederationNode, type Frame, type RpcResult } from './federation-protocol.js';
+import { safeAccountText, savedAccount } from './account-identity.js';
+import type { LastAccount } from './runtime-types.js';
+import { FEDERATION_VERSION, LEASE_MS, hash, identifier, parse, send, type CachedInstance, type CachedInventory, type FederationNode, type Frame, type RpcResult } from './federation-protocol.js';
 interface NodeRecord { id: string; name: string; lastSeen: string | null; verifier?: string; enrollment?: string; expires?: number }
 interface Pending { resolve(result: RpcResult): void; reject(error: unknown): void; timer: ReturnType<typeof setTimeout>; owner: string }
 interface Stream { owner: string; send(data: unknown): void; close(): void }
-interface Connection { ws: WebSocket; ready: boolean; seen: number; pending: Map<string, Pending>; streams: Map<string, Stream>; owners: Set<string> }
+interface Connection { ws: WebSocket; ready: boolean; seen: number; nextSync: number; pending: Map<string, Pending>; streams: Map<string, Stream>; owners: Set<string> }
+const INVENTORY_KEY = (nodeId: string) => `federation:inventory:${nodeId}`;
+const SYNC_FIRST_MS = 10_000;
+const SYNC_INTERVAL_MS = 5 * 60_000;
+const MAX_CACHED_INSTANCES = 500;
+/** Read-only owner of background syncs; it is never leased, so it cannot hold a login. */
+const SYNC_OWNER = 'central-sync';
+const STATES = new Set(['stopped', 'running', 'missing', 'busy', 'error', 'archived']);
+const time = (value: unknown) => typeof value === 'string' && value.length <= 40 && !Number.isNaN(Date.parse(value)) ? new Date(value).toISOString() : undefined;
+const record = (value: unknown): Record<string, unknown> => value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
+/** A machine's response is untrusted input: copy known fields only, never spread it. */
+function cachedInstance(value: unknown): CachedInstance | undefined {
+    const input = record(value), name = safeAccountText(input.name, 100), state = String(input.state);
+    if (!identifier(input.id) || !name || (input.engine !== 'codex' && input.engine !== 'claude-code') || !STATES.has(state)) return undefined;
+    const result: CachedInstance = { id: input.id, name, engine: input.engine, state };
+    const { cindy, provider } = record(input.authentication), accounts = record(input.accounts), last = record(input.lastAccounts);
+    if ((cindy === 'stored' || cindy === 'missing' || cindy === 'unknown') && (provider === 'authenticated' || provider === 'missing' || provider === 'unknown')) {
+        result.authentication = { cindy, provider };
+        result.accounts = { cindy: savedAccount(accounts.cindy), provider: savedAccount(accounts.provider) };
+        const checkedAt = time(input.accountsCheckedAt);
+        if (checkedAt) result.accountsCheckedAt = checkedAt;
+    }
+    const lastAccount = (item: unknown): LastAccount | null => {
+        const account = savedAccount(item), seenAt = time(record(item).seenAt);
+        return account && seenAt ? { ...account, seenAt } : null;
+    };
+    const lastAccounts = { cindy: lastAccount(last.cindy), provider: lastAccount(last.provider) };
+    if (lastAccounts.cindy || lastAccounts.provider) result.lastAccounts = lastAccounts;
+    return result;
+}
 export class FederationHub {
     private closed = false;
     private connections = new Map<string, Connection>();
@@ -18,12 +49,37 @@ export class FederationHub {
             for (const [nodeId, conn] of this.connections) {
                 if (Date.now() - conn.seen > LEASE_MS) conn.ws.terminate();
                 else if (conn.ready) { try { send(conn.ws, { type: 'lease', owners: [...conn.owners].map(owner => hash(nodeId + ':' + owner)) }); } catch { conn.ws.terminate(); } }
+                if (conn.ready && Date.now() >= conn.nextSync) void this.sync(nodeId, conn);
             }
         }, 10_000);
         this.timer.unref();
     }
     private persist() { this.store.set('federation:nodes', JSON.stringify(this.nodes)); }
-    listNodes(): FederationNode[] { return this.nodes.map(node => ({ id: node.id, name: node.name, online: this.connections.get(node.id)?.ready ?? false, lastSeen: this.connections.get(node.id)?.ready ? new Date(this.connections.get(node.id)!.seen).toISOString() : node.lastSeen })); }
+    listNodes(): FederationNode[] {
+        return this.nodes.map(node => {
+            const conn = this.connections.get(node.id);
+            if (conn?.ready) return { id: node.id, name: node.name, online: true, lastSeen: new Date(conn.seen).toISOString() };
+            const inventory = this.inventory(node.id);
+            return { id: node.id, name: node.name, online: false, lastSeen: node.lastSeen, ...(inventory ? { inventory } : {}) };
+        });
+    }
+    private inventory(nodeId: string): CachedInventory | undefined {
+        try { return this.store.secret<CachedInventory>(INVENTORY_KEY(nodeId)); } catch { return undefined; }
+    }
+    /** Keeps the newest instance list of a machine, encrypted, for display while it is offline. */
+    private remember(nodeId: string, conn: Connection, result: RpcResult) {
+        const instances = record(result.body).instances;
+        // A response that raced a revocation or reconnect must not recreate or roll back the copy.
+        if (result.status !== 200 || !Array.isArray(instances) || this.closed || this.connections.get(nodeId) !== conn) return;
+        conn.nextSync = Date.now() + SYNC_INTERVAL_MS;
+        this.store.setSecret(INVENTORY_KEY(nodeId), { syncedAt: new Date().toISOString(),
+            instances: instances.slice(0, MAX_CACHED_INSTANCES).map(cachedInstance).filter(item => !!item) } satisfies CachedInventory);
+    }
+    private async sync(nodeId: string, conn: Connection) {
+        conn.nextSync = Date.now() + SYNC_INTERVAL_MS;
+        try { this.remember(nodeId, conn, await this.rpc(nodeId, SYNC_OWNER, { type: 'request', method: 'GET', path: '/api/instances', operationId: randomUUID() }, false)); }
+        catch { /* The previous copy stays; the next interval tries again. */ }
+    }
     createEnrollment(name: string) {
         name = text(name, 100).trim();
         const nodeId = randomUUID();
@@ -49,7 +105,7 @@ export class FederationHub {
     accept(ws: WebSocket, nodeId: string, credential: string) {
         if (!this.authenticate(nodeId, credential)) { ws.close(1008, 'Machine authentication rejected'); return; }
         this.connections.get(nodeId)?.ws.terminate();
-        const conn: Connection = { ws, ready: false, seen: Date.now(), pending: new Map(), streams: new Map(), owners: new Set() };
+        const conn: Connection = { ws, ready: false, seen: Date.now(), nextSync: Date.now() + SYNC_FIRST_MS, pending: new Map(), streams: new Map(), owners: new Set() };
         this.connections.set(nodeId, conn);
         const cleanup = () => {
             if (this.connections.get(nodeId) === conn) {
@@ -89,7 +145,7 @@ export class FederationHub {
         });
     }
     revoke(nodeId: string) {
-        this.nodes = this.nodes.filter(node => node.id !== nodeId); this.persist();
+        this.nodes = this.nodes.filter(node => node.id !== nodeId); this.persist(); this.store.delete(INVENTORY_KEY(nodeId));
         this.connections.get(nodeId)?.ws.close(1008, 'Machine revoked');
         // Remove synchronously so no new request can race the close handshake.
         this.connections.get(nodeId)?.ws.terminate();
@@ -100,10 +156,10 @@ export class FederationHub {
         if (!conn?.ready || !this.nodes.some(node => node.id === nodeId && node.verifier)) throw new ApiError(503, 'NODE_OFFLINE', 'Machine is offline.');
         return conn;
     }
-    private rpc(nodeId: string, owner: string, frame: Frame): Promise<RpcResult> {
+    private rpc(nodeId: string, owner: string, frame: Frame, lease = true): Promise<RpcResult> {
         if (!identifier(owner)) throw new ApiError(400, 'INVALID_OWNER', 'Invalid owner.');
         const conn = this.connection(nodeId), id = randomUUID();
-        conn.owners.add(owner);
+        if (lease) conn.owners.add(owner);
         return new Promise((resolve, reject) => {
             const timer = setTimeout(() => { conn.pending.delete(id); reject(new ApiError(504, 'OPERATION_UNCERTAIN', 'Operation timed out. Check the machine before retrying.')); }, 30_000);
             timer.unref(); conn.pending.set(id, { resolve, reject, timer, owner });
@@ -111,7 +167,10 @@ export class FederationHub {
         });
     }
     async request(nodeId: string, owner: string, method: string, path: string, body?: unknown, operationId: string = randomUUID()): Promise<RpcResult> {
-        return this.rpc(nodeId, owner, { type: 'request', method, path, body, operationId });
+        const conn = this.connection(nodeId);
+        const result = await this.rpc(nodeId, owner, { type: 'request', method, path, body, operationId });
+        if (method === 'GET' && path === '/api/instances') this.remember(nodeId, conn, result);
+        return result;
     }
     async attachLogin(nodeId: string, owner: string, loginId: string, output: (data: unknown) => void, close: () => void) {
         const conn = this.connection(nodeId);

@@ -2,7 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { arch, cpus, freemem, hostname, networkInterfaces, release, totalmem, type } from 'node:os';
 import { Store, type InstanceRecord } from './store.js';
 import { DEFAULT_DIRECT_DOMAINS, gatewayAddress, normalizeDirectDomains } from './egress-gateway.js';
-import type { AccountIdentity, DockerRuntime, LoginRequest, ProxyTestResult, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
+import { savedAccount } from './account-identity.js';
+import type { AccountIdentity, DockerRuntime, LastAccounts, LoginRequest, ProxyTestResult, NetworkState, RuntimeInspection, RuntimeInstance, RuntimeLogin, RuntimeNetwork, RuntimeProxy, ShareRequest } from './runtime-types.js';
 export class ApiError extends Error {
     constructor(readonly status: number, readonly code: string, message: string) { super(message); }
 }
@@ -35,15 +36,18 @@ export interface InstanceView extends InstanceRecord {
     accounts?: RuntimeInspection['accounts'];
     /** When the saved login summary was last checked; absent when nothing is saved. */
     accountsCheckedAt?: string;
+    /** Last known identities, kept when a login expires, so the operator knows which account to use again. */
+    lastAccounts?: LastAccounts;
     checks?: unknown;
 }
-/** Saved per instance: login state, method and plan only — never names, emails or organizations. */
+/** Saved per instance, encrypted: login state, name, email, method and plan — never credentials or organizations. */
 interface AccountSummary {
     authentication: NonNullable<RuntimeInspection['authentication']>;
     accounts: { cindy: AccountIdentity | null; provider: AccountIdentity | null };
     checkedAt: string;
 }
 const ACCOUNT_KEY = (id: string) => `account-summary:${id}`;
+const LAST_ACCOUNTS_KEY = (id: string) => `last-accounts:${id}`;
 /** Set when an operator archives a stopped instance; cleared by the next successful start. */
 const ARCHIVED_KEY = (id: string) => `instance-archived:${id}`;
 const ARCHIVED = () => new ApiError(409, 'INSTANCE_ARCHIVED', 'This instance is archived. Start it to restore the container first.');
@@ -51,13 +55,6 @@ const ARCHIVED = () => new ApiError(409, 'INSTANCE_ARCHIVED', 'This instance is 
 const accountRecheckDelay = () => 3 * 3_600_000 + Math.random() * 2 * 3_600_000;
 /** First background check after a restart: spread over 1–30 minutes. */
 const accountStartupDelay = () => 60_000 + Math.random() * 29 * 60_000;
-function summarize(identity: AccountIdentity | null | undefined): AccountIdentity | null {
-    if (!identity) return null;
-    const method = identity.loginMethod;
-    // API Key logins keep only the method; plan text there may come from the key's account.
-    return method === 'api-key' ? { loginMethod: method }
-        : { ...(method ? { loginMethod: method } : {}), ...(identity.plan ? { plan: identity.plan } : {}) };
-}
 export interface LoginOperation {
     id: string;
     owner: string;
@@ -176,8 +173,9 @@ export class ManagerService {
         const proxy = record.proxyMode === 'custom' ? this.store.proxy(id) : null;
         const networkId = record.proxyMode === 'network' ? this.instanceNetworkId(id) : undefined;
         const networkName = networkId ? this.store.secret<NetworkRecord>(`network:${networkId}`)?.name : undefined;
+        const lastAccounts = this.lastAccounts(id);
         const instance = { ...record, ...(proxy ? { proxyUrl: proxy.url, proxyAuthConfigured: !!(proxy.username || proxy.password) } : {}),
-            ...(networkId ? { networkId, ...(networkName ? { networkName } : {}) } : {}) };
+            ...(networkId ? { networkId, ...(networkName ? { networkName } : {}) } : {}), ...(lastAccounts ? { lastAccounts } : {}) };
         if (this.busy.has(id))
             return { ...instance, state: 'busy' };
         try {
@@ -275,14 +273,25 @@ export class ManagerService {
         try { return this.store.secret<AccountSummary>(ACCOUNT_KEY(id)); }
         catch { return undefined; }
     }
+    private lastAccounts(id: string): LastAccounts | undefined {
+        try { return this.store.secret<LastAccounts>(LAST_ACCOUNTS_KEY(id)); }
+        catch { return undefined; }
+    }
     private saveAccountSummary(id: string, check: RuntimeInspection) {
         if (!check.authentication) return;
         const summary: AccountSummary = {
             authentication: check.authentication,
-            accounts: { cindy: summarize(check.accounts?.cindy), provider: summarize(check.accounts?.provider) },
+            accounts: { cindy: savedAccount(check.accounts?.cindy), provider: savedAccount(check.accounts?.provider) },
             checkedAt: new Date().toISOString(),
         };
         this.store.setSecret(ACCOUNT_KEY(id), summary);
+        // A missing or unreadable identity never erases the last known one.
+        const previous = this.lastAccounts(id), last: LastAccounts = { cindy: previous?.cindy ?? null, provider: previous?.provider ?? null };
+        for (const kind of ['cindy', 'provider'] as const) {
+            const account = summary.accounts[kind];
+            if (account && (account.displayName || account.email || account.loginMethod === 'api-key')) last[kind] = { ...account, seenAt: summary.checkedAt };
+        }
+        if (last.cindy || last.provider) this.store.setSecret(LAST_ACCOUNTS_KEY(id), last);
         this.nextAccountCheck.set(id, Date.now() + accountRecheckDelay());
     }
     /** Re-checks saved login summaries in the background, at most one instance per tick. */
@@ -301,7 +310,8 @@ export class ManagerService {
             for (const instance of instances) {
                 if (this.nextAccountCheck.has(instance.id)) continue;
                 const saved = this.accountSummary(instance.id);
-                const due = saved ? Date.parse(saved.checkedAt) + accountRecheckDelay() : 0;
+                // Summaries saved before identities were kept have no last accounts yet: check those soon.
+                const due = saved && this.lastAccounts(instance.id) ? Date.parse(saved.checkedAt) + accountRecheckDelay() : 0;
                 // Overdue or never checked: spread over the next minutes instead of all at once.
                 this.nextAccountCheck.set(instance.id, due > now ? due : now + accountStartupDelay());
             }
@@ -473,7 +483,7 @@ export class ManagerService {
         if (this.store.get(ARCHIVED_KEY(id)) && (await this.runtime.inspect(instance)).state === 'missing') throw ARCHIVED();
         this.busy.add(id);
         this.bump(id);
-        // The account may change; the next check saves a fresh summary.
+        // The account may change; the next check saves a fresh summary. The last known accounts stay.
         this.store.delete(ACCOUNT_KEY(id));
         let operation: LoginOperation | undefined;
         try {

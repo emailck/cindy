@@ -186,3 +186,35 @@ it('cancels an attached login when only its acknowledgement is lost, without blo
     await a.service.action(instance.id, { action: 'start' }); expect(a.runtime.starts).toBe(1);
     vi.useRealTimers();
 });
+
+// Rule: the central keeps an encrypted display copy of a machine's instances for offline use.
+// Gap: nothing was cached before. Minimal input: one background tick, a response with extra
+// secret-looking fields and a malformed row, then disconnect and revoke. Observable: only
+// allowlisted fields, offline only, no login lease for the sync, copy deleted on revoke.
+it('syncs an allowlisted encrypted copy in the background, serves it offline and drops it on revoke', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    const f = await fixture(), a = await f.node('Synthetic cache');
+    const id = '11111111-1111-4111-8111-111111111111', seenAt = '2026-01-01T00:00:00.000Z';
+    const last = { email: 'owner@example.test', loginMethod: 'claude', plan: 'team', seenAt };
+    vi.spyOn(a.service, 'list').mockResolvedValue([
+        { id, name: 'Synthetic one', engine: 'claude-code', state: 'running', proxyMode: 'custom', proxyUrl: 'http://proxy.invalid:1', createdAt: seenAt,
+            authentication: { cindy: 'stored', provider: 'missing' }, accountsCheckedAt: seenAt,
+            accounts: { cindy: { displayName: 'Synthetic Owner', organization: 'Synthetic org', token: 'synthetic-secret' }, provider: null },
+            lastAccounts: { cindy: null, provider: { ...last, token: 'synthetic-secret' } } },
+        { id: '../bad', name: 'Malformed', engine: 'claude-code', state: 'running' },
+    ] as any);
+    const key = `federation:inventory:${a.id}`;
+    expect(f.centralStore.get(key)).toBeUndefined();
+    vi.advanceTimersByTime(20_000);
+    await vi.waitFor(() => expect(f.centralStore.get(key)).toBeDefined());
+    expect(f.centralStore.get(key)).not.toMatch(/example|Synthetic/);
+    expect(f.hub.listNodes()[0]).not.toHaveProperty('inventory');
+    await a.connector.close();
+    await vi.waitFor(() => expect(f.hub.listNodes()[0]!.online).toBe(false));
+    expect(f.hub.listNodes()[0]!.inventory).toEqual({ syncedAt: expect.any(String), instances: [{
+        id, name: 'Synthetic one', engine: 'claude-code', state: 'running', authentication: { cindy: 'stored', provider: 'missing' },
+        accounts: { cindy: { displayName: 'Synthetic Owner' }, provider: null }, accountsCheckedAt: seenAt, lastAccounts: { cindy: null, provider: last },
+    }] });
+    f.hub.revoke(a.id);
+    expect(f.centralStore.get(key)).toBeUndefined();
+});

@@ -59,7 +59,7 @@ let failedCheckId = "";
 let created = false;
 let omitAuthentication = false;
 let accountSnapshots: Record<string, unknown> = {};
-// Saved login summary the node returns in the instance list (method and plan only).
+// Saved login summary the node returns in the instance list.
 let listSummary: Record<string, unknown> | undefined;
 let includeOther = false;
 let authenticated = true;
@@ -730,6 +730,29 @@ it("shows saved login summaries in the list and prefers a live check", async () 
   expect(within(row).queryByText(/Checked/)).toBeNull();
 });
 
+// Rule, tier unit: after a login expires the operator still sees which account to use
+// again, in the list and the detail page. Minimal input: missing provider with a last account.
+it("shows the last account once a provider login has expired", async () => {
+  listSummary = {
+    authentication: { cindy: "stored", provider: "missing" },
+    accounts: { cindy: { displayName: "Synthetic Owner" }, provider: null },
+    accountsCheckedAt: new Date().toISOString(),
+    lastAccounts: {
+      cindy: { displayName: "Old owner", seenAt: "2026-01-01T00:00:00.000Z" },
+      provider: { email: "last@example.test", seenAt: "2026-01-01T00:00:00.000Z" },
+    },
+  };
+  render(<App />);
+  const row = await screen.findByRole("button", { name: /My CLI/ });
+  await within(row).findByText("Last account: last@example.test");
+  // A signed-in slot shows its current account only.
+  expect(within(row).getByText("Synthetic Owner")).toBeTruthy();
+  expect(row.textContent).not.toContain("Old owner");
+  providerStatus = "missing";
+  fireEvent.click(row);
+  await screen.findByText(/Last account: last@example\.test · last confirmed/);
+});
+
 // Regression, tier unit: the list row used to print provider.displayName, which for
 // an API Key login is the masked key. Minimal input: API Key account checked in the
 // detail page, then back to the list. The row must show only the login method.
@@ -803,6 +826,7 @@ function centralFixture() {
       name: "Alpha computer",
       online: true,
       lastSeen: null as string | null,
+      inventory: undefined as unknown,
     },
     {
       id: "beta",
@@ -1133,5 +1157,41 @@ it("shows enrollment only in memory and revokes a computer without stopping inst
   });
   expect(
     fixture.requests.some((request) => request.body?.action === "stop"),
+  ).toBe(false);
+});
+
+// Rule, tier unit: an offline node shows the central's last synced copy, read-only.
+// Minimal input: offline node with one instance whose provider login had expired.
+it("shows the last synced instances and accounts of an offline node", async () => {
+  const fixture = centralFixture();
+  Object.assign(fixture.nodes[0], {
+    online: false,
+    inventory: {
+      syncedAt: "2026-01-01T00:00:00.000Z",
+      instances: [
+        {
+          id: "test",
+          name: "Cached CLI",
+          engine: "claude-code",
+          state: "running",
+          authentication: { cindy: "stored", provider: "missing" },
+          accounts: { cindy: { displayName: "Cached owner" }, provider: null },
+          lastAccounts: {
+            cindy: null,
+            provider: { email: "last@example.test", seenAt: "2026-01-01T00:00:00.000Z" },
+          },
+        },
+      ],
+    },
+  });
+  render(<App />);
+  fireEvent.click(await screen.findByRole("button", { name: "View last sync" }));
+  const cached = await screen.findByRole("region", { name: "Instances at last sync" });
+  expect(within(cached).getByText("Cached CLI")).toBeTruthy();
+  expect(within(cached).getByText("Cached owner")).toBeTruthy();
+  expect(within(cached).getByText("Last account: last@example.test")).toBeTruthy();
+  expect(within(cached).queryByRole("button")).toBeNull();
+  expect(
+    fixture.requests.some((request) => request.path.includes("/nodes/alpha/api")),
   ).toBe(false);
 });

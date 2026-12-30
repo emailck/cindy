@@ -98,6 +98,13 @@ running instances rely on their current host and may need a controlled restart
 after upgrading the CLI image. Native Codex identity uses its local account-session
 query without refreshing remote workspace metadata or running a model.
 
+**Last account.** Each check saves the login state together with the account name, email,
+login method and plan, encrypted in the manager's own database; organizations, keys and
+tokens are never saved, and an API Key login keeps only its method. When a login expires
+or a new login starts, the last known account stays visible as **Last account**, so you
+know which one to authorize again. An account that had already expired before this was
+introduced appears after its next successful login and check.
+
 **Archive.** A stopped instance's container still references the image it was created
 from, so that image cannot be removed after an update. **Archive** (enabled only while
 stopped) removes just that service container; both volumes, with the Cindy login, the
@@ -242,8 +249,13 @@ require Docker; it routes management operations to the selected standalone manag
 Each machine keeps its existing standalone manager, administrator password,
 instances, Proxy settings, native account credentials and Docker volumes. Local
 and central controls use that machine's same service and instance locks. The
-central manager stores machine registration and credential verification data;
-it does not take ownership of remote instance databases or native accounts.
+central manager stores machine registration and credential verification data,
+plus an encrypted display copy of each machine's instance names, states and
+account names (no credentials, Proxy or network settings). It refreshes that copy
+every five minutes while the machine is connected and whenever the page reads its
+instances, shows it read-only with its sync time while the machine is offline, and
+deletes it when the machine is revoked. The central
+does not take ownership of remote instance databases or native accounts.
 Instances keep running if the central manager is unavailable, and local pages
 remain usable. There is no instance migration, scheduling or automatic failover.
 

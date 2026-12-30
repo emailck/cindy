@@ -1,5 +1,6 @@
 import { Federation } from "./Federation";
 import { AgentMark } from "./AgentMark";
+import { accountName, lastAccountText } from "./accounts";
 import { ProxyFields, proxyFormData } from "./ProxyFields";
 import { NetworksPanel } from "./Networks";
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
@@ -37,7 +38,7 @@ function mergeInstance(
   incoming: Instance,
   verified = false,
 ): Instance {
-  // A check made in this page outranks the node's saved summary (which omits names and emails).
+  // A check made in this page outranks the node's saved summary (which is older and omits the organization).
   const keepLive =
     !verified &&
     !!current?.accountsLive &&
@@ -515,6 +516,8 @@ export function App({
       item.accounts?.cindy?.email ?? "",
       item.accounts?.provider?.displayName ?? "",
       item.accounts?.provider?.email ?? "",
+      accountName(item.lastAccounts?.cindy) ?? "",
+      accountName(item.lastAccounts?.provider) ?? "",
     ]
       .join(" ")
       .toLowerCase();
@@ -924,6 +927,8 @@ export function App({
                   const engineLabel =
                     item.engine === "codex" ? "Codex" : "Claude Code";
                   const provider = providerSummary(item);
+                  const lastProvider = lastAccountText(item, "provider", t);
+                  const lastCindy = lastAccountText(item, "cindy", t);
                   const proxyLabel =
                     item.proxyMode === "none"
                       ? t("none")
@@ -965,13 +970,23 @@ export function App({
                               )}
                             </>
                           ) : (
-                            <span className="row-provider-label muted">
-                              {t(
-                                provState === "missing"
-                                  ? "authMissing"
-                                  : (provState ?? "unknown"),
+                            <>
+                              <span className="row-provider-label muted">
+                                {t(
+                                  provState === "missing"
+                                    ? "authMissing"
+                                    : (provState ?? "unknown"),
+                                )}
+                              </span>
+                              {lastProvider && (
+                                <span
+                                  className="row-account-detail"
+                                  title={lastProvider}
+                                >
+                                  {lastProvider}
+                                </span>
                               )}
-                            </span>
+                            </>
                           )}
                         </span>
                       </div>
@@ -997,6 +1012,11 @@ export function App({
                         {item.accounts?.cindy?.displayName && (
                           <span className="row-account-detail">
                             {item.accounts.cindy.displayName}
+                          </span>
+                        )}
+                        {lastCindy && (
+                          <span className="row-account-detail" title={lastCindy}>
+                            {lastCindy}
                           </span>
                         )}
                         {item.accountsCheckedAt && !item.accountsLive && (
@@ -1288,6 +1308,7 @@ export function App({
                           ? "authMissing"
                           : "unknown",
                       )}
+                      <LastAccountNote item={instance} kind="cindy" t={t} />
                     </div>
                   )}
                 </div>
@@ -1336,6 +1357,7 @@ export function App({
                           ? "authMissing"
                           : "unknown",
                       )}
+                      <LastAccountNote item={instance} kind="provider" t={t} />
                     </div>
                   )}
                 </div>
@@ -1720,6 +1742,26 @@ export function App({
         </main>
       )}
     </>
+  );
+}
+
+/** Which account to sign in with again after a login expired. */
+function LastAccountNote({
+  item,
+  kind,
+  t,
+}: {
+  item: Instance;
+  kind: "cindy" | "provider";
+  t: (key: Key) => string;
+}) {
+  const text = lastAccountText(item, kind, t);
+  if (!text) return null;
+  const seenAt = item.lastAccounts![kind]!.seenAt;
+  return (
+    <p className="last-account">
+      {text} · {t("lastSeenSignedIn")}: {new Date(seenAt).toLocaleString()}
+    </p>
   );
 }
 

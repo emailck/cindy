@@ -5,6 +5,11 @@ export interface AccountIdentity {
   plan?: string;
   organization?: string;
 }
+/** Last known identity of a login slot; kept after the login expires. */
+export interface LastAccounts {
+  cindy: (AccountIdentity & { seenAt: string }) | null;
+  provider: (AccountIdentity & { seenAt: string }) | null;
+}
 export interface Instance {
   id: string;
   name: string;
@@ -27,11 +32,25 @@ export interface Instance {
     cindy: "stored" | "missing" | "unknown";
     provider: "authenticated" | "missing" | "unknown";
   };
-  /** Set when authentication/accounts come from the node's saved summary (method and plan only). */
+  /** Set when authentication/accounts come from the node's saved summary. */
   accountsCheckedAt?: string;
+  /** Absent on nodes updated before last accounts were kept. */
+  lastAccounts?: LastAccounts;
   /** Client-only: accounts came from a check made in this page, so they outrank a saved summary. */
   accountsLive?: boolean;
 }
+/** Central copy of an offline node's instances: display fields only. */
+export type CachedInstance = Pick<
+  Instance,
+  | "id"
+  | "name"
+  | "engine"
+  | "state"
+  | "authentication"
+  | "accounts"
+  | "accountsCheckedAt"
+  | "lastAccounts"
+>;
 /** Read-only facts about a computer's Manager host (GET /api/host). */
 export interface HostInfo {
   hostname: string;
